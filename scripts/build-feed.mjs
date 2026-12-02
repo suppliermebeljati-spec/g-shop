@@ -3,7 +3,6 @@ import path from 'node:path';
 
 const CONFIG = {
   SITE: 'https://www.furnituresultan.com',
-  // Opsional: ganti ke label khusus produk, misal .../feeds/posts/default/-/Produk
   BLOGGER_FEED: 'https://www.furnituresultan.com/feeds/posts/default',
   POSTS_PER_PAGE: 150,
   MAX_POSTS: 10000,
@@ -11,6 +10,17 @@ const CONFIG = {
   SKIP_PREORDER_WITHOUT_DATE: true,
   DEFAULT_BRAND: 'Sultan Klasik Furniture',
   OUTPUT_FILE: 'docs/feed.xml'
+};
+
+const stats = {
+  totalEntries: 0,
+  included: 0,
+  duplicate: 0,
+  noContent: 0,
+  noSchema: 0,
+  missingFieldOrPrice: 0,
+  estimatedPrice: 0,
+  preorderNoDate: 0
 };
 
 async function main() {
@@ -21,6 +31,8 @@ async function main() {
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, xml, 'utf8');
 
+  console.log('=== RINGKASAN FEED ===');
+  console.log(JSON.stringify(stats, null, 2));
   console.log(`Generated ${products.length} products -> ${CONFIG.OUTPUT_FILE}`);
 }
 
@@ -28,9 +40,9 @@ async function getAllProducts() {
   const products = [];
   const seenIds = new Set();
   let startIndex = 1;
-  let fetched = 0;
+  let totalResults = Infinity;
 
-  while (fetched < CONFIG.MAX_POSTS) {
+  while (startIndex <= totalResults && stats.totalEntries < CONFIG.MAX_POSTS) {
     const url =
       `${CONFIG.BLOGGER_FEED}?alt=json&max-results=${CONFIG.POSTS_PER_PAGE}&start-index=${startIndex}`;
 
@@ -43,18 +55,25 @@ async function getAllProducts() {
     }
 
     const data = await res.json();
+    const feedTotal = Number(data?.feed?.openSearch$totalResults?.$t || 0);
+    if (feedTotal > 0) totalResults = feedTotal;
+
     const entries = data?.feed?.entry || [];
     if (!entries.length) break;
 
     for (const entry of entries) {
+      stats.totalEntries++;
       const product = parseBloggerEntry(entry);
-      if (!product || seenIds.has(product.id)) continue;
+      if (!product) continue;
+      if (seenIds.has(product.id)) {
+        stats.duplicate++;
+        continue;
+      }
       seenIds.add(product.id);
+      stats.included++;
       products.push(product);
     }
 
-    fetched += entries.length;
-    if (entries.length < CONFIG.POSTS_PER_PAGE) break;
     startIndex += entries.length;
   }
 
@@ -63,11 +82,17 @@ async function getAllProducts() {
 
 function parseBloggerEntry(entry) {
   let html = entry?.content?.$t || entry?.summary?.$t || '';
-  if (!html) return null;
+  if (!html) {
+    stats.noContent++;
+    return null;
+  }
 
   html = decodeHtml(html);
 
-  if (!/schema\.org\/Product/i.test(html)) return null;
+  if (!/schema\.org\/Product/i.test(html)) {
+    stats.noSchema++;
+    return null;
+  }
 
   const title =
     extractProp(html, 'name', 'content') ||
@@ -105,7 +130,10 @@ function parseBloggerEntry(entry) {
   const price = parsePrice(priceRaw);
   const id = sku || url;
 
-  if (!id || !title || !url || !image || !price) return null;
+  if (!id || !title || !url || !image || !price) {
+    stats.missingFieldOrPrice++;
+    return null;
+  }
 
   const pageText = stripHtml(html).toLowerCase();
   if (
@@ -113,6 +141,7 @@ function parseBloggerEntry(entry) {
     (pageText.includes('estimasi harga') ||
       pageText.includes('harga sewaktu-waktu dapat berubah'))
   ) {
+    stats.estimatedPrice++;
     return null;
   }
 
@@ -122,6 +151,7 @@ function parseBloggerEntry(entry) {
     CONFIG.SKIP_PREORDER_WITHOUT_DATE &&
     !normalizeAvailabilityDate(availabilityDate)
   ) {
+    stats.preorderNoDate++;
     return null;
   }
 
