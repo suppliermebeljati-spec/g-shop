@@ -7,7 +7,13 @@ const CONFIG = {
   CONCURRENCY: 12,
   MAX_URLS: 15000,
   SKIP_ESTIMATED_PRICE: false,
-  SKIP_PREORDER_WITHOUT_DATE: true,
+  // Tetap masukkan preorder meskipun tidak ada tanggal di HTML
+  SKIP_PREORDER_WITHOUT_DATE: false,
+  // Estimasi default (hari dari hari ini) jika preorder tidak punya tanggal di HTML,
+  // karena Google Merchant Center mewajibkan g:availability_date untuk status preorder.
+  // Set 0 jika ingin membiarkan g:availability_date kosong.
+  PREORDER_DEFAULT_DAYS: 21,
+  UPGRADE_BLOGGER_IMAGE_SIZE: 's1600',
   DEFAULT_BRAND: 'Sultan Klasik Furniture',
   OUTPUT_FILE: 'docs/feed.xml'
 };
@@ -19,7 +25,9 @@ const stats = {
   included: 0,
   duplicate: 0,
   noSchema: 0,
-  missingFieldOrPrice: 0,
+  missingImage: 0,
+  missingPrice: 0,
+  missingOther: 0,
   estimatedPrice: 0,
   preorderNoDate: 0
 };
@@ -81,7 +89,7 @@ async function fetchTextWithRetry(url, retries = 3) {
     try {
       const res = await fetch(url, {
         signal: controller.signal,
-        headers: { 'User-Agent': 'SultanFurnitureProductFeed/3.0' }
+        headers: { 'User-Agent': 'SultanFurnitureProductFeed/3.1' }
       });
       if (res.ok) return await res.text();
       if ((res.status === 429 || res.status >= 500) && attempt < retries) {
@@ -102,7 +110,6 @@ async function getAllSitemapUrls(sitemapUrl) {
   const xml = await fetchTextWithRetry(sitemapUrl);
   const locs = extractLocs(xml);
 
-  // Jika sitemap.xml adalah sitemapindex (berisi sub-sitemap)
   if (/<sitemapindex\b/i.test(xml)) {
     const allUrls = [];
     for (const subSitemapUrl of locs) {
@@ -132,7 +139,7 @@ function extractLocs(xml) {
 
 function parseProductPage(url, html) {
   const jsonLd = extractJsonLdProduct(html);
-  const hasMicrodata = /schema\.org\/Product/i.test(html);
+  const hasMicrodata = /schema\.org\/Product|itemprop\s*=\s*["']price["']/i.test(html);
 
   if (!hasMicrodata && !jsonLd) {
     stats.noSchema++;
@@ -187,12 +194,14 @@ function parseProductPage(url, html) {
     if (imgMatch) image = imgMatch[1];
   }
 
+  image = upgradeBloggerImage(String(image || '').trim());
+
   const category = extractProp(html, 'category', null) || jsonLd?.category || '';
   const availabilityHref =
     extractProp(html, 'availability', 'href') ||
     offer?.availability ||
     '';
-  const availabilityDate =
+  const availabilityDateRaw =
     extractProp(html, 'availabilityStarts', 'content') ||
     extractProp(html, 'availability_date', 'content') ||
     extractProp(html, 'availabilityStarts', 'href') ||
@@ -202,8 +211,16 @@ function parseProductPage(url, html) {
   const price = parsePrice(priceRaw);
   const id = sku || url;
 
-  if (!id || !title || !url || !image || !price) {
-    stats.missingFieldOrPrice++;
+  if (!image) {
+    stats.missingImage++;
+    return null;
+  }
+  if (!price) {
+    stats.missingPrice++;
+    return null;
+  }
+  if (!id || !title || !url) {
+    stats.missingOther++;
     return null;
   }
 
@@ -214,13 +231,16 @@ function parseProductPage(url, html) {
   }
 
   const availability = mapAvailability(availabilityHref);
-  if (
-    availability === 'preorder' &&
-    CONFIG.SKIP_PREORDER_WITHOUT_DATE &&
-    !normalizeAvailabilityDate(availabilityDate)
-  ) {
-    stats.preorderNoDate++;
-    return null;
+  let availabilityDate = normalizeAvailabilityDate(availabilityDateRaw);
+
+  if (availability === 'preorder' && !availabilityDate) {
+    if (CONFIG.SKIP_PREORDER_WITHOUT_DATE) {
+      stats.preorderNoDate++;
+      return null;
+    }
+    if (CONFIG.PREORDER_DEFAULT_DAYS > 0) {
+      availabilityDate = getFutureIsoDate(CONFIG.PREORDER_DEFAULT_DAYS);
+    }
   }
 
   return {
@@ -228,15 +248,30 @@ function parseProductPage(url, html) {
     title: cleanText(title).substring(0, 150),
     description: cleanText(description).substring(0, 5000),
     link: url,
-    image_link: String(image).trim(),
+    image_link: image,
     price: formatPrice(price, currency),
     availability,
     condition: 'new',
     brand: cleanText(brand),
     mpn: sku ? String(sku).trim() : '',
     product_type: cleanText(category),
-    availability_date: normalizeAvailabilityDate(availabilityDate)
+    availability_date: availabilityDate
   };
+}
+
+function upgradeBloggerImage(url) {
+  if (!url || !CONFIG.UPGRADE_BLOGGER_IMAGE_SIZE) return url;
+  if (!/googleusercontent\.com|bp\.blogspot\.com/i.test(url)) return url;
+  return url.replace(/\/(s\d+|w\d+-h\d+(?:-[^/]+)?)\/([^/]+)$/, `/${CONFIG.UPGRADE_BLOGGER_IMAGE_SIZE}/$2`);
+}
+
+function getFutureIsoDate(days) {
+  const dt = new Date(Date.now() + days * 86400000);
+  const wib = new Date(dt.getTime() + 7 * 3600000);
+  const yyyy = wib.getUTCFullYear();
+  const mm = String(wib.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(wib.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}T00:00:00+0700`;
 }
 
 function extractJsonLdProduct(html) {
@@ -395,6 +430,7 @@ function cleanText(value) {
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<[^>]*>/g, ' ')
+    .replace(/\[cite:\s*[^\]]*\]/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
