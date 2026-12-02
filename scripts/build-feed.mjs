@@ -3,22 +3,21 @@ import path from 'node:path';
 
 const CONFIG = {
   SITE: 'https://www.furnituresultan.com',
-  BLOGGER_FEED: 'https://www.furnituresultan.com/feeds/posts/default',
-  POSTS_PER_PAGE: 150,
-  MAX_POSTS: 10000,
-  // Set false agar catatan "harga sewaktu-waktu dapat berubah" tidak membuang produk
+  SITEMAP_URL: 'https://www.furnituresultan.com/sitemap.xml',
+  CONCURRENCY: 12,
+  MAX_URLS: 15000,
   SKIP_ESTIMATED_PRICE: false,
-  // Google Merchant Center mewajibkan availability_date untuk status preorder
   SKIP_PREORDER_WITHOUT_DATE: true,
   DEFAULT_BRAND: 'Sultan Klasik Furniture',
   OUTPUT_FILE: 'docs/feed.xml'
 };
 
 const stats = {
-  totalEntries: 0,
+  totalUrls: 0,
+  fetchedOk: 0,
+  fetchFailed: 0,
   included: 0,
   duplicate: 0,
-  noContent: 0,
   noSchema: 0,
   missingFieldOrPrice: 0,
   estimatedPrice: 0,
@@ -26,53 +25,30 @@ const stats = {
 };
 
 async function main() {
-  const products = await getAllProducts();
-  const xml = buildRssFeed(products);
+  const urls = await getAllSitemapUrls(CONFIG.SITEMAP_URL);
+  const limitedUrls = urls.slice(0, CONFIG.MAX_URLS);
+  stats.totalUrls = limitedUrls.length;
+  console.log(`Found ${limitedUrls.length} URLs from sitemap.xml`);
 
-  const outPath = path.resolve(CONFIG.OUTPUT_FILE);
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  fs.writeFileSync(outPath, xml, 'utf8');
-
-  console.log('=== RINGKASAN FEED ===');
-  console.log(JSON.stringify(stats, null, 2));
-  console.log(`Generated ${products.length} products -> ${CONFIG.OUTPUT_FILE}`);
-}
-
-async function fetchWithRetry(url, retries = 3) {
-  for (let attempt = 1; attempt <= retries; attempt++) {
-    const res = await fetch(url, {
-      headers: { 'User-Agent': 'SultanFurnitureProductFeed/2.1' }
-    });
-    if (res.ok) return res;
-    if ((res.status === 429 || res.status >= 500) && attempt < retries) {
-      await new Promise((r) => setTimeout(r, attempt * 1000));
-      continue;
-    }
-    throw new Error(`Blogger feed HTTP ${res.status}: ${url}`);
-  }
-}
-
-async function getAllProducts() {
   const products = [];
   const seenIds = new Set();
-  let startIndex = 1;
-  let totalResults = Infinity;
 
-  while (startIndex <= totalResults && stats.totalEntries < CONFIG.MAX_POSTS) {
-    const url =
-      `${CONFIG.BLOGGER_FEED}?alt=json&max-results=${CONFIG.POSTS_PER_PAGE}&start-index=${startIndex}`;
+  for (let i = 0; i < limitedUrls.length; i += CONFIG.CONCURRENCY) {
+    const batch = limitedUrls.slice(i, i + CONFIG.CONCURRENCY);
+    const results = await Promise.all(
+      batch.map(async (url) => {
+        try {
+          const html = await fetchTextWithRetry(url);
+          stats.fetchedOk++;
+          return parseProductPage(url, html);
+        } catch {
+          stats.fetchFailed++;
+          return null;
+        }
+      })
+    );
 
-    const res = await fetchWithRetry(url);
-    const data = await res.json();
-    const feedTotal = Number(data?.feed?.openSearch$totalResults?.$t || 0);
-    if (feedTotal > 0) totalResults = feedTotal;
-
-    const entries = data?.feed?.entry || [];
-    if (!entries.length) break;
-
-    for (const entry of entries) {
-      stats.totalEntries++;
-      const product = parseBloggerEntry(entry);
+    for (const product of results) {
       if (!product) continue;
       if (seenIds.has(product.id)) {
         stats.duplicate++;
@@ -83,22 +59,78 @@ async function getAllProducts() {
       products.push(product);
     }
 
-    startIndex += entries.length;
-    await new Promise((r) => setTimeout(r, 150));
+    if ((i + CONFIG.CONCURRENCY) % 120 === 0) {
+      console.log(`Processed ${Math.min(i + CONFIG.CONCURRENCY, limitedUrls.length)}/${limitedUrls.length}...`);
+    }
   }
 
-  return products;
+  const xml = buildRssFeed(products);
+  const outPath = path.resolve(CONFIG.OUTPUT_FILE);
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, xml, 'utf8');
+
+  console.log('=== RINGKASAN FEED (SITEMAP) ===');
+  console.log(JSON.stringify(stats, null, 2));
+  console.log(`Generated ${products.length} products -> ${CONFIG.OUTPUT_FILE}`);
 }
 
-function parseBloggerEntry(entry) {
-  let html = entry?.content?.$t || entry?.summary?.$t || '';
-  if (!html) {
-    stats.noContent++;
-    return null;
+async function fetchTextWithRetry(url, retries = 3) {
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'SultanFurnitureProductFeed/3.0' }
+      });
+      if (res.ok) return await res.text();
+      if ((res.status === 429 || res.status >= 500) && attempt < retries) {
+        await new Promise((r) => setTimeout(r, attempt * 800));
+        continue;
+      }
+      throw new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      if (attempt >= retries) throw err;
+      await new Promise((r) => setTimeout(r, attempt * 800));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+async function getAllSitemapUrls(sitemapUrl) {
+  const xml = await fetchTextWithRetry(sitemapUrl);
+  const locs = extractLocs(xml);
+
+  // Jika sitemap.xml adalah sitemapindex (berisi sub-sitemap)
+  if (/<sitemapindex\b/i.test(xml)) {
+    const allUrls = [];
+    for (const subSitemapUrl of locs) {
+      try {
+        const subXml = await fetchTextWithRetry(subSitemapUrl);
+        allUrls.push(...extractLocs(subXml));
+      } catch (err) {
+        console.warn(`Gagal baca sub-sitemap ${subSitemapUrl}: ${err.message}`);
+      }
+    }
+    return [...new Set(allUrls)];
   }
 
-  html = decodeHtml(html);
+  return [...new Set(locs)];
+}
 
+function extractLocs(xml) {
+  const locs = [];
+  const regex = /<loc>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?\s*<\/loc>/gi;
+  let match;
+  while ((match = regex.exec(xml)) !== null) {
+    const url = decodeHtml(match[1].trim());
+    if (url.startsWith('http')) locs.push(url);
+  }
+  return locs;
+}
+
+function parseProductPage(url, html) {
   const jsonLd = extractJsonLdProduct(html);
   const hasMicrodata = /schema\.org\/Product/i.test(html);
 
@@ -111,7 +143,8 @@ function parseBloggerEntry(entry) {
     extractProp(html, 'name', 'content') ||
     extractProp(html, 'name', null) ||
     jsonLd?.name ||
-    entry?.title?.$t ||
+    extractMeta(html, 'property', 'og:title') ||
+    extractTitleTag(html) ||
     '';
 
   const sku = extractProp(html, 'sku', null) || jsonLd?.sku || '';
@@ -137,6 +170,7 @@ function parseBloggerEntry(entry) {
     extractProp(html, 'description', 'content') ||
     extractProp(html, 'description', null) ||
     jsonLd?.description ||
+    extractMeta(html, 'name', 'description') ||
     '';
 
   let image =
@@ -145,6 +179,7 @@ function parseBloggerEntry(entry) {
     extractProp(html, 'image', 'src') ||
     extractProp(html, 'image', 'href') ||
     (Array.isArray(jsonLd?.image) ? jsonLd.image[0] : jsonLd?.image) ||
+    extractMeta(html, 'property', 'og:image') ||
     '';
   if (typeof image === 'object' && image?.url) image = image.url;
   if (!image) {
@@ -164,7 +199,6 @@ function parseBloggerEntry(entry) {
     offer?.availabilityStarts ||
     '';
 
-  const url = getEntryUrl(entry);
   const price = parsePrice(priceRaw);
   const id = sku || url;
 
@@ -174,10 +208,7 @@ function parseBloggerEntry(entry) {
   }
 
   const pageText = stripHtml(html).toLowerCase();
-  if (
-    CONFIG.SKIP_ESTIMATED_PRICE &&
-    pageText.includes('estimasi harga')
-  ) {
+  if (CONFIG.SKIP_ESTIMATED_PRICE && pageText.includes('estimasi harga')) {
     stats.estimatedPrice++;
     return null;
   }
@@ -229,10 +260,22 @@ function extractJsonLdProduct(html) {
   return null;
 }
 
-function getEntryUrl(entry) {
-  const links = entry?.link || [];
-  const alt = links.find((l) => l.rel === 'alternate' && l.href);
-  return alt ? alt.href : '';
+function extractMeta(html, attrName, attrValue) {
+  const regex = /<meta\b[^>]*>/gi;
+  let match;
+  while ((match = regex.exec(html)) !== null) {
+    const tag = match[0];
+    if (getAttribute(tag, attrName).toLowerCase() === attrValue.toLowerCase()) {
+      const content = getAttribute(tag, 'content');
+      if (content) return decodeHtml(content);
+    }
+  }
+  return '';
+}
+
+function extractTitleTag(html) {
+  const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  return m ? cleanText(m[1]) : '';
 }
 
 function extractProp(html, property, attributeName) {
