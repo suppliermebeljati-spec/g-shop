@@ -6,7 +6,9 @@ const CONFIG = {
   BLOGGER_FEED: 'https://www.furnituresultan.com/feeds/posts/default',
   POSTS_PER_PAGE: 150,
   MAX_POSTS: 10000,
-  SKIP_ESTIMATED_PRICE: true,
+  // Set false agar catatan "harga sewaktu-waktu dapat berubah" tidak membuang produk
+  SKIP_ESTIMATED_PRICE: false,
+  // Google Merchant Center mewajibkan availability_date untuk status preorder
   SKIP_PREORDER_WITHOUT_DATE: true,
   DEFAULT_BRAND: 'Sultan Klasik Furniture',
   OUTPUT_FILE: 'docs/feed.xml'
@@ -36,6 +38,20 @@ async function main() {
   console.log(`Generated ${products.length} products -> ${CONFIG.OUTPUT_FILE}`);
 }
 
+async function fetchWithRetry(url, retries = 3) {
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'SultanFurnitureProductFeed/2.1' }
+    });
+    if (res.ok) return res;
+    if ((res.status === 429 || res.status >= 500) && attempt < retries) {
+      await new Promise((r) => setTimeout(r, attempt * 1000));
+      continue;
+    }
+    throw new Error(`Blogger feed HTTP ${res.status}: ${url}`);
+  }
+}
+
 async function getAllProducts() {
   const products = [];
   const seenIds = new Set();
@@ -46,14 +62,7 @@ async function getAllProducts() {
     const url =
       `${CONFIG.BLOGGER_FEED}?alt=json&max-results=${CONFIG.POSTS_PER_PAGE}&start-index=${startIndex}`;
 
-    const res = await fetch(url, {
-      headers: { 'User-Agent': 'SultanFurnitureProductFeed/2.0' }
-    });
-
-    if (!res.ok) {
-      throw new Error(`Blogger feed HTTP ${res.status}: ${url}`);
-    }
-
+    const res = await fetchWithRetry(url);
     const data = await res.json();
     const feedTotal = Number(data?.feed?.openSearch$totalResults?.$t || 0);
     if (feedTotal > 0) totalResults = feedTotal;
@@ -75,6 +84,7 @@ async function getAllProducts() {
     }
 
     startIndex += entries.length;
+    await new Promise((r) => setTimeout(r, 150));
   }
 
   return products;
@@ -89,7 +99,10 @@ function parseBloggerEntry(entry) {
 
   html = decodeHtml(html);
 
-  if (!/schema\.org\/Product/i.test(html)) {
+  const jsonLd = extractJsonLdProduct(html);
+  const hasMicrodata = /schema\.org\/Product/i.test(html);
+
+  if (!hasMicrodata && !jsonLd) {
     stats.noSchema++;
     return null;
   }
@@ -97,33 +110,58 @@ function parseBloggerEntry(entry) {
   const title =
     extractProp(html, 'name', 'content') ||
     extractProp(html, 'name', null) ||
+    jsonLd?.name ||
     entry?.title?.$t ||
     '';
 
-  const sku = extractProp(html, 'sku', null);
-  const priceRaw = extractProp(html, 'price', 'content');
-  const currency = extractProp(html, 'priceCurrency', 'content') || 'IDR';
-  const brand = extractProp(html, 'brand', null) || CONFIG.DEFAULT_BRAND;
+  const sku = extractProp(html, 'sku', null) || jsonLd?.sku || '';
+  const offer = Array.isArray(jsonLd?.offers) ? jsonLd.offers[0] : jsonLd?.offers;
+
+  const priceRaw =
+    extractProp(html, 'price', 'content') ||
+    extractProp(html, 'price', null) ||
+    offer?.price ||
+    '';
+
+  const currency =
+    extractProp(html, 'priceCurrency', 'content') ||
+    offer?.priceCurrency ||
+    'IDR';
+
+  const brand =
+    extractProp(html, 'brand', null) ||
+    (typeof jsonLd?.brand === 'string' ? jsonLd.brand : jsonLd?.brand?.name) ||
+    CONFIG.DEFAULT_BRAND;
+
   const description =
     extractProp(html, 'description', 'content') ||
     extractProp(html, 'description', null) ||
+    jsonLd?.description ||
     '';
 
   let image =
     extractProp(html, 'contentUrl', 'href') ||
     extractProp(html, 'image', 'content') ||
+    extractProp(html, 'image', 'src') ||
+    extractProp(html, 'image', 'href') ||
+    (Array.isArray(jsonLd?.image) ? jsonLd.image[0] : jsonLd?.image) ||
     '';
+  if (typeof image === 'object' && image?.url) image = image.url;
   if (!image) {
     const imgMatch = html.match(/<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/i);
     if (imgMatch) image = imgMatch[1];
   }
 
-  const category = extractProp(html, 'category', null) || '';
-  const availabilityHref = extractProp(html, 'availability', 'href') || '';
+  const category = extractProp(html, 'category', null) || jsonLd?.category || '';
+  const availabilityHref =
+    extractProp(html, 'availability', 'href') ||
+    offer?.availability ||
+    '';
   const availabilityDate =
     extractProp(html, 'availabilityStarts', 'content') ||
     extractProp(html, 'availability_date', 'content') ||
     extractProp(html, 'availabilityStarts', 'href') ||
+    offer?.availabilityStarts ||
     '';
 
   const url = getEntryUrl(entry);
@@ -138,8 +176,7 @@ function parseBloggerEntry(entry) {
   const pageText = stripHtml(html).toLowerCase();
   if (
     CONFIG.SKIP_ESTIMATED_PRICE &&
-    (pageText.includes('estimasi harga') ||
-      pageText.includes('harga sewaktu-waktu dapat berubah'))
+    pageText.includes('estimasi harga')
   ) {
     stats.estimatedPrice++;
     return null;
@@ -160,7 +197,7 @@ function parseBloggerEntry(entry) {
     title: cleanText(title).substring(0, 150),
     description: cleanText(description).substring(0, 5000),
     link: url,
-    image_link: image,
+    image_link: String(image).trim(),
     price: formatPrice(price, currency),
     availability,
     condition: 'new',
@@ -169,6 +206,27 @@ function parseBloggerEntry(entry) {
     product_type: cleanText(category),
     availability_date: normalizeAvailabilityDate(availabilityDate)
   };
+}
+
+function extractJsonLdProduct(html) {
+  const regex = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let match;
+  while ((match = regex.exec(html)) !== null) {
+    try {
+      const parsed = JSON.parse(match[1].trim());
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        if (item?.['@type'] === 'Product') return item;
+        if (Array.isArray(item?.['@graph'])) {
+          const found = item['@graph'].find((g) => g?.['@type'] === 'Product');
+          if (found) return found;
+        }
+      }
+    } catch {
+      // Abaikan JSON-LD tidak valid
+    }
+  }
+  return null;
 }
 
 function getEntryUrl(entry) {
