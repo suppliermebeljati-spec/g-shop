@@ -7,8 +7,9 @@ const CONFIG = {
   CONCURRENCY: 12,
   MAX_URLS: 15000,
   SKIP_ESTIMATED_PRICE: false,
-  // Tetap masukkan preorder meskipun tidak ada tanggal di HTML
-  SKIP_PREORDER_WITHOUT_DATE: false,
+  // Lewati semua produk pre-order
+  SKIP_PREORDER: true,
+  SKIP_PREORDER_WITHOUT_DATE: true,
   // Estimasi default (hari dari hari ini) jika preorder tidak punya tanggal di HTML,
   // karena Google Merchant Center mewajibkan g:availability_date untuk status preorder.
   // Set 0 jika ingin membiarkan g:availability_date kosong.
@@ -29,6 +30,7 @@ const stats = {
   missingPrice: 0,
   missingOther: 0,
   estimatedPrice: 0,
+  preorderSkipped: 0,
   preorderNoDate: 0
 };
 
@@ -233,6 +235,11 @@ function parseProductPage(url, html) {
   const availability = mapAvailability(availabilityHref);
   let availabilityDate = normalizeAvailabilityDate(availabilityDateRaw);
 
+  if (CONFIG.SKIP_PREORDER && (availability === 'preorder' || /pre[-\s]?order|presale/i.test(availabilityHref))) {
+    stats.preorderSkipped++;
+    return null;
+  }
+
   if (availability === 'preorder' && !availabilityDate) {
     if (CONFIG.SKIP_PREORDER_WITHOUT_DATE) {
       stats.preorderNoDate++;
@@ -260,9 +267,13 @@ function parseProductPage(url, html) {
 }
 
 function upgradeBloggerImage(url) {
-  if (!url || !CONFIG.UPGRADE_BLOGGER_IMAGE_SIZE) return url;
-  if (!/googleusercontent\.com|bp\.blogspot\.com/i.test(url)) return url;
-  return url.replace(/\/(s\d+|w\d+-h\d+(?:-[^/]+)?)\/([^/]+)$/, `/${CONFIG.UPGRADE_BLOGGER_IMAGE_SIZE}/$2`);
+  if (!url) return '';
+  let clean = String(url).trim();
+  if (clean.startsWith('//')) clean = 'https:' + clean;
+  if (clean.startsWith('http://')) clean = clean.replace(/^http:\/\//i, 'https://');
+  if (!CONFIG.UPGRADE_BLOGGER_IMAGE_SIZE) return clean;
+  if (!/googleusercontent\.com|bp\.blogspot\.com/i.test(clean)) return clean;
+  return clean.replace(/\/(s\d+|w\d+-h\d+(?:-[^/]+)?)\/([^/]+)$/, `/${CONFIG.UPGRADE_BLOGGER_IMAGE_SIZE}/$2`);
 }
 
 function getFutureIsoDate(days) {
