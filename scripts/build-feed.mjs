@@ -11,9 +11,7 @@ const CONFIG = {
   // (wajib menyertakan g:availability_date berformat ISO 8601, maks. 1 tahun ke depan)
   SKIP_PREORDER: false,
   SKIP_PREORDER_WITHOUT_DATE: false,
-  // Estimasi default (hari dari hari ini) jika preorder tidak punya tanggal di HTML,
-  // karena Google Merchant Center mewajibkan g:availability_date untuk status preorder.
-  // Set 0 jika ingin membiarkan g:availability_date kosong.
+  // Estimasi default (hari dari hari ini) jika preorder tidak punya tanggal di HTML/JSON-LD
   PREORDER_DEFAULT_DAYS: 21,
   UPGRADE_BLOGGER_IMAGE_SIZE: 's1600',
   DEFAULT_BRAND: 'Sultan Klasik Furniture',
@@ -213,6 +211,12 @@ function parseProductPage(url, html) {
   }
 
   image = upgradeBloggerImage(String(image || '').trim());
+  if (!/^https?:\/\//i.test(image)) {
+    image = upgradeBloggerImage(extractMeta(html, 'property', 'og:image'));
+  }
+  if (!/^https?:\/\//i.test(image)) {
+    image = '';
+  }
 
   const category = extractProp(html, 'category', null) || jsonLd?.category || '';
   const availabilityHref =
