@@ -7,9 +7,10 @@ const CONFIG = {
   CONCURRENCY: 12,
   MAX_URLS: 15000,
   SKIP_ESTIMATED_PRICE: false,
-  // Lewati semua produk pre-order
-  SKIP_PREORDER: true,
-  SKIP_PREORDER_WITHOUT_DATE: true,
+  // Masukkan produk preorder/backorder sesuai dokumentasi Google Merchant Center
+  // (wajib menyertakan g:availability_date berformat ISO 8601, maks. 1 tahun ke depan)
+  SKIP_PREORDER: false,
+  SKIP_PREORDER_WITHOUT_DATE: false,
   // Estimasi default (hari dari hari ini) jika preorder tidak punya tanggal di HTML,
   // karena Google Merchant Center mewajibkan g:availability_date untuk status preorder.
   // Set 0 jika ingin membiarkan g:availability_date kosong.
@@ -240,13 +241,13 @@ function parseProductPage(url, html) {
     return null;
   }
 
-  if (availability === 'preorder' && !availabilityDate) {
+  if ((availability === 'preorder' || availability === 'backorder') && !availabilityDate) {
     if (CONFIG.SKIP_PREORDER_WITHOUT_DATE) {
       stats.preorderNoDate++;
       return null;
     }
     if (CONFIG.PREORDER_DEFAULT_DAYS > 0) {
-      availabilityDate = getFutureIsoDate(CONFIG.PREORDER_DEFAULT_DAYS);
+      availabilityDate = getFutureIsoDate(Math.min(CONFIG.PREORDER_DEFAULT_DAYS, 365));
     }
   }
 
