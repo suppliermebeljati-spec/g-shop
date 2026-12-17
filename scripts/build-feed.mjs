@@ -183,15 +183,30 @@ function parseProductPage(url, html) {
     extractMeta(html, 'name', 'description') ||
     '';
 
+  // Cari URL asli jika jsonLd.image berupa object {@id: "..."} yang mengarah ke ImageObject di @graph
+  let jsonLdImage = Array.isArray(jsonLd?.image) ? jsonLd.image[0] : jsonLd?.image;
+  if (jsonLdImage && typeof jsonLdImage === 'object') {
+    if (jsonLdImage.url || jsonLdImage.contentUrl) {
+      jsonLdImage = jsonLdImage.url || jsonLdImage.contentUrl;
+    } else if (jsonLdImage['@id']) {
+      const refObj = findJsonLdById(html, jsonLdImage['@id']);
+      jsonLdImage = refObj?.contentUrl || refObj?.url || '';
+    } else {
+      jsonLdImage = '';
+    }
+  }
+
   let image =
     extractProp(html, 'contentUrl', 'href') ||
     extractProp(html, 'image', 'content') ||
     extractProp(html, 'image', 'src') ||
     extractProp(html, 'image', 'href') ||
-    (Array.isArray(jsonLd?.image) ? jsonLd.image[0] : jsonLd?.image) ||
+    jsonLdImage ||
     extractMeta(html, 'property', 'og:image') ||
     '';
-  if (typeof image === 'object' && image?.url) image = image.url;
+  if (image && typeof image === 'object') {
+    image = image.contentUrl || image.url || '';
+  }
   if (!image) {
     const imgMatch = html.match(/<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/i);
     if (imgMatch) image = imgMatch[1];
@@ -303,6 +318,28 @@ function extractJsonLdProduct(html) {
         if (item?.['@type'] === 'Product') return item;
         if (Array.isArray(item?.['@graph'])) {
           const found = item['@graph'].find((g) => g?.['@type'] === 'Product');
+          if (found) return found;
+        }
+      }
+    } catch {
+      // Abaikan JSON-LD tidak valid
+    }
+  }
+  return null;
+}
+
+function findJsonLdById(html, targetId) {
+  if (!targetId) return null;
+  const regex = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let match;
+  while ((match = regex.exec(html)) !== null) {
+    try {
+      const parsed = JSON.parse(match[1].trim());
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        if (item?.['@id'] === targetId) return item;
+        if (Array.isArray(item?.['@graph'])) {
+          const found = item['@graph'].find((g) => g?.['@id'] === targetId);
           if (found) return found;
         }
       }
