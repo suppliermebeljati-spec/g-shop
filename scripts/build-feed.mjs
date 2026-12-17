@@ -242,11 +242,17 @@ function parseProductPage(url, html) {
   }
 
   if ((availability === 'preorder' || availability === 'backorder') && !availabilityDate) {
-    if (CONFIG.SKIP_PREORDER_WITHOUT_DATE) {
+    const handlingDays =
+      Number(offer?.shippingDetails?.deliveryTime?.handlingTime?.maxValue) ||
+      Number(offer?.shippingDetails?.deliveryTime?.handlingTime?.minValue) ||
+      0;
+
+    if (handlingDays > 0) {
+      availabilityDate = getFutureIsoDate(Math.min(handlingDays, 365));
+    } else if (CONFIG.SKIP_PREORDER_WITHOUT_DATE) {
       stats.preorderNoDate++;
       return null;
-    }
-    if (CONFIG.PREORDER_DEFAULT_DAYS > 0) {
+    } else if (CONFIG.PREORDER_DEFAULT_DAYS > 0) {
       availabilityDate = getFutureIsoDate(Math.min(CONFIG.PREORDER_DEFAULT_DAYS, 365));
     }
   }
@@ -274,7 +280,7 @@ function upgradeBloggerImage(url) {
   if (clean.startsWith('http://')) clean = clean.replace(/^http:\/\//i, 'https://');
   if (!CONFIG.UPGRADE_BLOGGER_IMAGE_SIZE) return clean;
   if (!/googleusercontent\.com|bp\.blogspot\.com/i.test(clean)) return clean;
-  return clean.replace(/\/(s\d+|w\d+-h\d+(?:-[^/]+)?)\/([^/]+)$/, `/${CONFIG.UPGRADE_BLOGGER_IMAGE_SIZE}/$2`);
+  return clean.replace(/\/(s\d+|w\d+(?:-h\d+)?(?:-[^/]+)?)\/([^/]+)$/, `/${CONFIG.UPGRADE_BLOGGER_IMAGE_SIZE}/$2`);
 }
 
 function getFutureIsoDate(days) {
