@@ -1,574 +1,352 @@
-import fs from 'node:fs';
-import path from 'node:path';
+/**
+ * Google Shopping Feed Generator - Sultan Klasik Furniture
+ * Sumber: https://www.furnituresultan.com/
+ * Fitur:
+ * - Mengambil gambar HD (w1200-rw) dari JSON-LD Product / .pdp-gallery (BUKAN thumbnail s72-c)
+ * - Mengambil deskripsi utuh dari .pdp-lead / JSON-LD Product
+ * - Memperbaiki judul dobel kata
+ * - Menyertakan label pengiriman & pengembalian custom furniture
+ * - Sinkronisasi otomatis ke docs/feed.xml & feed.xml
+ */
 
-const CONFIG = {
-  SITE: 'https://www.furnituresultan.com',
-  SITEMAP_URL: 'https://www.furnituresultan.com/sitemap.xml',
-  CONCURRENCY: 12,
-  MAX_URLS: 15000,
-  SKIP_ESTIMATED_PRICE: false,
-  // Masukkan produk preorder/backorder sesuai dokumentasi Google Merchant Center
-  // (wajib menyertakan g:availability_date berformat ISO 8601, maks. 1 tahun ke depan)
-  SKIP_PREORDER: false,
-  SKIP_PREORDER_WITHOUT_DATE: false,
-  // Estimasi default (hari dari hari ini) jika preorder tidak punya tanggal di HTML/JSON-LD
-  PREORDER_DEFAULT_DAYS: 21,
-  UPGRADE_BLOGGER_IMAGE_SIZE: 's1600',
-  // Batas maksimal additional_image_link per produk di Google Merchant Center
-  MAX_ADDITIONAL_IMAGES: 10,
-  DEFAULT_BRAND: 'Sultan Klasik Furniture',
-  OUTPUT_FILE: 'docs/feed.xml'
-};
+import fs from "node:fs";
+import path from "node:path";
 
-const stats = {
-  totalUrls: 0,
-  fetchedOk: 0,
-  fetchFailed: 0,
-  included: 0,
-  duplicate: 0,
-  noSchema: 0,
-  missingImage: 0,
-  missingPrice: 0,
-  missingOther: 0,
-  estimatedPrice: 0,
-  preorderSkipped: 0,
-  preorderNoDate: 0,
-  productsWithMultipleImages: 0
-};
+const SITE_URL = "https://www.furnituresultan.com";
+const FEED_ENDPOINT = `${SITE_URL}/feeds/posts/default?alt=json&max-results=150`;
+const BRAND_NAME = "Sultan Klasik Furniture";
+const CURRENCY = "IDR";
+const SHIPPING_POLICY_URL = `${SITE_URL}/p/kebijakan-pengiriman.html`;
+const RETURN_POLICY_URL = `${SITE_URL}/p/kebijakan-pengembalian-dan-pengembalian.html`;
 
-async function main() {
-  const urls = await getAllSitemapUrls(CONFIG.SITEMAP_URL);
-  const limitedUrls = urls.slice(0, CONFIG.MAX_URLS);
-  stats.totalUrls = limitedUrls.length;
-  console.log(`Found ${limitedUrls.length} URLs from sitemap.xml`);
+const OUTPUT_PATHS = [
+  path.resolve("docs/feed.xml"),
+  path.resolve("feed.xml"),
+];
 
-  const products = [];
-  const seenIds = new Set();
+const USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-  for (let i = 0; i < limitedUrls.length; i += CONFIG.CONCURRENCY) {
-    const batch = limitedUrls.slice(i, i + CONFIG.CONCURRENCY);
-    const results = await Promise.all(
-      batch.map(async (url) => {
-        try {
-          const html = await fetchTextWithRetry(url);
-          stats.fetchedOk++;
-          return parseProductPage(url, html);
-        } catch {
-          stats.fetchFailed++;
-          return null;
-        }
-      })
-    );
-
-    for (const product of results) {
-      if (!product) continue;
-      if (seenIds.has(product.id)) {
-        stats.duplicate++;
-        continue;
-      }
-      seenIds.add(product.id);
-      stats.included++;
-      if (product.additional_image_links.length > 0) {
-        stats.productsWithMultipleImages++;
-      }
-      products.push(product);
-    }
-
-    if ((i + CONFIG.CONCURRENCY) % 120 === 0) {
-      console.log(`Processed ${Math.min(i + CONFIG.CONCURRENCY, limitedUrls.length)}/${limitedUrls.length}...`);
-    }
-  }
-
-  const xml = buildRssFeed(products);
-  const outPath = path.resolve(CONFIG.OUTPUT_FILE);
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  fs.writeFileSync(outPath, xml, 'utf8');
-
-  console.log('=== RINGKASAN FEED (SITEMAP) ===');
-  console.log(JSON.stringify(stats, null, 2));
-  console.log(`Generated ${products.length} products -> ${CONFIG.OUTPUT_FILE}`);
+function escapeXml(str = "") {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
 }
 
-async function fetchTextWithRetry(url, retries = 3) {
-  for (let attempt = 1; attempt <= retries; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
-    try {
-      const res = await fetch(url, {
-        signal: controller.signal,
-        headers: { 'User-Agent': 'SultanFurnitureProductFeed/3.2' }
-      });
-      if (res.ok) return await res.text();
-      if ((res.status === 429 || res.status >= 500) && attempt < retries) {
-        await new Promise((r) => setTimeout(r, attempt * 800));
-        continue;
-      }
-      throw new Error(`HTTP ${res.status}`);
-    } catch (err) {
-      if (attempt >= retries) throw err;
-      await new Promise((r) => setTimeout(r, attempt * 800));
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-}
-
-async function getAllSitemapUrls(sitemapUrl) {
-  const xml = await fetchTextWithRetry(sitemapUrl);
-  const locs = extractLocs(xml);
-
-  if (/<sitemapindex\b/i.test(xml)) {
-    const allUrls = [];
-    for (const subSitemapUrl of locs) {
-      try {
-        const subXml = await fetchTextWithRetry(subSitemapUrl);
-        allUrls.push(...extractLocs(subXml));
-      } catch (err) {
-        console.warn(`Gagal baca sub-sitemap ${subSitemapUrl}: ${err.message}`);
-      }
-    }
-    return [...new Set(allUrls)];
-  }
-
-  return [...new Set(locs)];
-}
-
-function extractLocs(xml) {
-  const locs = [];
-  const regex = /<loc>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?\s*<\/loc>/gi;
-  let match;
-  while ((match = regex.exec(xml)) !== null) {
-    const url = decodeHtml(match[1].trim());
-    if (url.startsWith('http')) locs.push(url);
-  }
-  return locs;
-}
-
-function parseProductPage(url, html) {
-  const jsonLd = extractJsonLdProduct(html);
-  const hasMicrodata = /schema\.org\/Product|itemprop\s*=\s*["']price["']/i.test(html);
-
-  if (!hasMicrodata && !jsonLd) {
-    stats.noSchema++;
-    return null;
-  }
-
-  const title =
-    extractProp(html, 'name', 'content') ||
-    extractProp(html, 'name', null) ||
-    jsonLd?.name ||
-    extractMeta(html, 'property', 'og:title') ||
-    extractTitleTag(html) ||
-    '';
-
-  const sku = extractProp(html, 'sku', null) || jsonLd?.sku || '';
-  const offer = Array.isArray(jsonLd?.offers) ? jsonLd.offers[0] : jsonLd?.offers;
-
-  const priceRaw =
-    extractProp(html, 'price', 'content') ||
-    extractProp(html, 'price', null) ||
-    offer?.price ||
-    '';
-
-  const currency =
-    extractProp(html, 'priceCurrency', 'content') ||
-    offer?.priceCurrency ||
-    'IDR';
-
-  const brand =
-    extractProp(html, 'brand', null) ||
-    (typeof jsonLd?.brand === 'string' ? jsonLd.brand : jsonLd?.brand?.name) ||
-    CONFIG.DEFAULT_BRAND;
-
-  const description =
-    extractProp(html, 'description', 'content') ||
-    extractProp(html, 'description', null) ||
-    jsonLd?.description ||
-    extractMeta(html, 'name', 'description') ||
-    '';
-
-  // Kumpulkan SEMUA gambar dari JSON-LD, Microdata, OpenGraph, dan tag <img>
-  const allImages = extractAllImages(html, jsonLd);
-  const primaryImage = allImages[0] || '';
-  const additionalImages = allImages.slice(1, 1 + CONFIG.MAX_ADDITIONAL_IMAGES);
-
-  const category = extractProp(html, 'category', null) || jsonLd?.category || '';
-  const availabilityHref =
-    extractProp(html, 'availability', 'href') ||
-    offer?.availability ||
-    '';
-  const availabilityDateRaw =
-    extractProp(html, 'availabilityStarts', 'content') ||
-    extractProp(html, 'availability_date', 'content') ||
-    extractProp(html, 'availabilityStarts', 'href') ||
-    offer?.availabilityStarts ||
-    '';
-
-  const price = parsePrice(priceRaw);
-  const id = sku || url;
-
-  if (!primaryImage) {
-    stats.missingImage++;
-    return null;
-  }
-  if (!price) {
-    stats.missingPrice++;
-    return null;
-  }
-  if (!id || !title || !url) {
-    stats.missingOther++;
-    return null;
-  }
-
-  const pageText = stripHtml(html).toLowerCase();
-  if (CONFIG.SKIP_ESTIMATED_PRICE && pageText.includes('estimasi harga')) {
-    stats.estimatedPrice++;
-    return null;
-  }
-
-  const availability = mapAvailability(availabilityHref);
-  let availabilityDate = normalizeAvailabilityDate(availabilityDateRaw);
-
-  if (CONFIG.SKIP_PREORDER && (availability === 'preorder' || /pre[-\s]?order|presale/i.test(availabilityHref))) {
-    stats.preorderSkipped++;
-    return null;
-  }
-
-  if ((availability === 'preorder' || availability === 'backorder') && !availabilityDate) {
-    const handlingDays =
-      Number(offer?.shippingDetails?.deliveryTime?.handlingTime?.maxValue) ||
-      Number(offer?.shippingDetails?.deliveryTime?.handlingTime?.minValue) ||
-      0;
-
-    if (handlingDays > 0) {
-      availabilityDate = getFutureIsoDate(Math.min(handlingDays, 365));
-    } else if (CONFIG.SKIP_PREORDER_WITHOUT_DATE) {
-      stats.preorderNoDate++;
-      return null;
-    } else if (CONFIG.PREORDER_DEFAULT_DAYS > 0) {
-      availabilityDate = getFutureIsoDate(Math.min(CONFIG.PREORDER_DEFAULT_DAYS, 365));
-    }
-  }
-
-  return {
-    id: String(id).trim(),
-    title: cleanText(title).substring(0, 150),
-    description: cleanText(description).substring(0, 5000),
-    link: url,
-    image_link: primaryImage,
-    additional_image_links: additionalImages,
-    price: formatPrice(price, currency),
-    availability,
-    condition: 'new',
-    brand: cleanText(brand),
-    mpn: sku ? String(sku).trim() : '',
-    product_type: cleanText(category),
-    availability_date: availabilityDate
-  };
-}
-
-function extractAllImages(html, jsonLd) {
-  const candidates = [];
-
-  const pushUrl = (raw) => {
-    if (!raw) return;
-    if (Array.isArray(raw)) {
-      for (const item of raw) pushUrl(item);
-      return;
-    }
-    if (typeof raw === 'object') {
-      if (raw.contentUrl || raw.url) {
-        pushUrl(raw.contentUrl || raw.url);
-      } else if (raw['@id']) {
-        const refObj = findJsonLdById(html, raw['@id']);
-        if (refObj) pushUrl(refObj.contentUrl || refObj.url);
-      }
-      return;
-    }
-    const upgraded = upgradeBloggerImage(decodeHtml(String(raw).trim()));
-    if (!/^https?:\/\//i.test(upgraded)) return;
-    // Abaikan gambar avatar/logo/ikon umum Blogger yang tidak relevan
-    if (/\/s(?:16|24|32|48|64)\//i.test(upgraded)) return;
-    if (/icon|favicon|sprite|spacer|blank\.gif|logo/i.test(upgraded) && !/googleusercontent\.com|bp\.blogspot\.com/i.test(upgraded)) return;
-    candidates.push(upgraded);
-  };
-
-  // 1. Microdata itemprop (semua kemunculan)
-  for (const val of extractAllProps(html, 'contentUrl', 'href')) pushUrl(val);
-  for (const val of extractAllProps(html, 'image', 'content')) pushUrl(val);
-  for (const val of extractAllProps(html, 'image', 'src')) pushUrl(val);
-  for (const val of extractAllProps(html, 'image', 'href')) pushUrl(val);
-
-  // 2. JSON-LD image (bisa string, object, atau array)
-  if (jsonLd?.image) pushUrl(jsonLd.image);
-
-  // 3. Meta og:image (semua kemunculan)
-  const metaRegex = /<meta\b[^>]*>/gi;
-  let metaMatch;
-  while ((metaMatch = metaRegex.exec(html)) !== null) {
-    const tag = metaMatch[0];
-    if (getAttribute(tag, 'property').toLowerCase() === 'og:image') {
-      pushUrl(getAttribute(tag, 'content'));
-    }
-  }
-
-  // 4. Semua tag <img> di halaman (prioritaskan gambar dari CDN Blogger / googleusercontent)
-  const imgRegex = /<img\b[^>]*>/gi;
-  let imgMatch;
-  while ((imgMatch = imgRegex.exec(html)) !== null) {
-    const tag = imgMatch[0];
-    const src = getAttribute(tag, 'data-src') || getAttribute(tag, 'src');
-    if (src && /googleusercontent\.com|bp\.blogspot\.com/i.test(src)) {
-      pushUrl(src);
-    }
-  }
-
-  // Hapus duplikat dengan mempertahankan urutan prioritas
-  return [...new Set(candidates)];
-}
-
-function upgradeBloggerImage(url) {
-  if (!url) return '';
-  let clean = String(url).trim();
-  if (clean.startsWith('//')) clean = 'https:' + clean;
-  if (clean.startsWith('http://')) clean = clean.replace(/^http:\/\//i, 'https://');
-  if (!CONFIG.UPGRADE_BLOGGER_IMAGE_SIZE) return clean;
-  if (!/googleusercontent\.com|bp\.blogspot\.com/i.test(clean)) return clean;
-  return clean.replace(/\/(s\d+|w\d+(?:-h\d+)?(?:-[^/]+)?)\/([^/]+)$/, `/${CONFIG.UPGRADE_BLOGGER_IMAGE_SIZE}/$2`);
-}
-
-function getFutureIsoDate(days) {
-  const dt = new Date(Date.now() + days * 86400000);
-  const wib = new Date(dt.getTime() + 7 * 3600000);
-  const yyyy = wib.getUTCFullYear();
-  const mm = String(wib.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(wib.getUTCDate()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}T00:00:00+0700`;
-}
-
-function extractJsonLdProduct(html) {
-  const regex = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
-  let match;
-  while ((match = regex.exec(html)) !== null) {
-    try {
-      const parsed = JSON.parse(match[1].trim());
-      const items = Array.isArray(parsed) ? parsed : [parsed];
-      for (const item of items) {
-        if (item?.['@type'] === 'Product') return item;
-        if (Array.isArray(item?.['@graph'])) {
-          const found = item['@graph'].find((g) => g?.['@type'] === 'Product');
-          if (found) return found;
-        }
-      }
-    } catch {
-      // Abaikan JSON-LD tidak valid
-    }
-  }
-  return null;
-}
-
-function findJsonLdById(html, targetId) {
-  if (!targetId) return null;
-  const regex = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
-  let match;
-  while ((match = regex.exec(html)) !== null) {
-    try {
-      const parsed = JSON.parse(match[1].trim());
-      const items = Array.isArray(parsed) ? parsed : [parsed];
-      for (const item of items) {
-        if (item?.['@id'] === targetId) return item;
-        if (Array.isArray(item?.['@graph'])) {
-          const found = item['@graph'].find((g) => g?.['@id'] === targetId);
-          if (found) return found;
-        }
-      }
-    } catch {
-      // Abaikan JSON-LD tidak valid
-    }
-  }
-  return null;
-}
-
-function extractMeta(html, attrName, attrValue) {
-  const regex = /<meta\b[^>]*>/gi;
-  let match;
-  while ((match = regex.exec(html)) !== null) {
-    const tag = match[0];
-    if (getAttribute(tag, attrName).toLowerCase() === attrValue.toLowerCase()) {
-      const content = getAttribute(tag, 'content');
-      if (content) return decodeHtml(content);
-    }
-  }
-  return '';
-}
-
-function extractTitleTag(html) {
-  const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  return m ? cleanText(m[1]) : '';
-}
-
-function extractProp(html, property, attributeName) {
-  const results = extractAllProps(html, property, attributeName);
-  return results[0] || '';
-}
-
-function extractAllProps(html, property, attributeName) {
-  const results = [];
-  const tagRegex = /<[a-z][^>]*>/gi;
-  const targetProp = property.toLowerCase();
-  let match;
-
-  while ((match = tagRegex.exec(html)) !== null) {
-    const tag = match[0];
-    const itemprop = getAttribute(tag, 'itemprop');
-    if (!itemprop) continue;
-
-    const props = itemprop.toLowerCase().split(/\s+/);
-    if (!props.includes(targetProp)) continue;
-
-    if (attributeName) {
-      const value = getAttribute(tag, attributeName);
-      if (value) results.push(decodeHtml(value));
-    } else {
-      const tagNameMatch = tag.match(/^<([a-z][\w:-]*)/i);
-      if (!tagNameMatch) continue;
-      const tagName = tagNameMatch[1];
-      const start = match.index + tag.length;
-      const closeRegex = new RegExp('</' + escapeRegex(tagName) + '\\s*>', 'ig');
-      closeRegex.lastIndex = start;
-      const close = closeRegex.exec(html);
-      if (close) {
-        results.push(cleanText(html.substring(start, close.index)));
-      }
-    }
-  }
-  return results;
-}
-
-function getAttribute(tag, name) {
-  const regex = new RegExp(
-    '\\b' + escapeRegex(name) + '\\s*=\\s*(["\'])(.*?)\\1',
-    'i'
-  );
-  const match = tag.match(regex);
-  return match ? match[2] : '';
-}
-
-function parsePrice(value) {
-  if (!value) return 0;
-  let clean = String(value).replace(/[^\d.,]/g, '');
-  if (/^\d{1,3}(\.\d{3})+(,\d{1,2})?$/.test(clean)) {
-    clean = clean.replace(/\./g, '').replace(',', '.');
-  } else {
-    clean = clean.replace(/,/g, '');
-  }
-  const parsed = Number(clean);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-}
-
-function formatPrice(price, currency) {
-  return `${price.toFixed(2)} ${String(currency || 'IDR').toUpperCase()}`;
-}
-
-function mapAvailability(href) {
-  const value = String(href).toLowerCase();
-  if (value.includes('preorder') || value.includes('presale')) return 'preorder';
-  if (value.includes('backorder')) return 'backorder';
-  if (value.includes('outofstock') || value.includes('soldout')) return 'out_of_stock';
-  return 'in_stock';
-}
-
-function normalizeAvailabilityDate(value) {
-  if (!value) return '';
-  const date = String(value).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    return `${date}T00:00:00+0700`;
-  }
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?([+-]\d{2}:?\d{2}|Z)$/i.test(date)) {
-    return date.replace(/([+-]\d{2}):(\d{2})$/, '$1$2');
-  }
-  return '';
-}
-
-function buildRssFeed(products) {
-  const items = products
-    .map((p) => {
-      let xml = '<item>';
-      xml += `<g:id>${xmlEscape(p.id)}</g:id>`;
-      xml += `<g:title>${xmlEscape(p.title)}</g:title>`;
-      xml += `<g:description>${xmlEscape(p.description || p.title)}</g:description>`;
-      xml += `<g:link>${xmlEscape(p.link)}</g:link>`;
-      xml += `<g:image_link>${xmlEscape(p.image_link)}</g:image_link>`;
-      if (Array.isArray(p.additional_image_links)) {
-        for (const extraImg of p.additional_image_links) {
-          xml += `<g:additional_image_link>${xmlEscape(extraImg)}</g:additional_image_link>`;
-        }
-      }
-      xml += `<g:price>${xmlEscape(p.price)}</g:price>`;
-      xml += `<g:availability>${xmlEscape(p.availability)}</g:availability>`;
-      xml += '<g:condition>new</g:condition>';
-      if (p.brand) xml += `<g:brand>${xmlEscape(p.brand)}</g:brand>`;
-      if (p.mpn) xml += `<g:mpn>${xmlEscape(p.mpn)}</g:mpn>`;
-      if (p.product_type) xml += `<g:product_type>${xmlEscape(p.product_type)}</g:product_type>`;
-      if (p.availability_date) {
-        xml += `<g:availability_date>${xmlEscape(p.availability_date)}</g:availability_date>`;
-      }
-      xml += '</item>';
-      return xml;
-    })
-    .join('');
-
-  return (
-    '<?xml version="1.0" encoding="UTF-8"?>' +
-    '<rss version="2.0" xmlns:g="http://base.google.com/ns/1.0">' +
-    '<channel>' +
-    '<title>Sultan Furniture Product Feed</title>' +
-    `<link>${xmlEscape(CONFIG.SITE)}</link>` +
-    '<description>Automatically generated product feed from Sultan Furniture Blogger</description>' +
-    items +
-    '</channel></rss>'
-  );
-}
-
-function cleanText(value) {
-  return decodeHtml(String(value || ''))
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/\[cite:\s*[^\]]*\]/gi, ' ')
-    .replace(/\s+/g, ' ')
+function stripHtml(html = "") {
+  return String(html)
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\s+/g, " ")
     .trim();
 }
 
-function stripHtml(value) {
-  return String(value || '').replace(/<[^>]*>/g, ' ');
+function normalizeUrl(url = "") {
+  if (!url) return "";
+  let clean = url.trim();
+  clean = clean.replace(/^http:\/\//i, "https://");
+  clean = clean.replace(/https?:\/\/pintu\.furnituresultan\.com/i, SITE_URL);
+  clean = clean.replace(/https?:\/\/furnituresultan\.com/i, SITE_URL);
+  clean = clean.replace(/\?m=1\b/i, "");
+  clean = clean.replace(/&m=1\b/i, "");
+  return clean;
 }
 
-function decodeHtml(value) {
-  return String(value || '')
-    .replace(/\x26nbsp;/gi, ' ')
-    .replace(/\x26amp;/gi, '&')
-    .replace(/\x26quot;/gi, '"')
-    .replace(/\x26#39;|\x26apos;/gi, "'")
-    .replace(/\x26lt;/gi, '<')
-    .replace(/\x26gt;/gi, '>')
-    .replace(/\x26#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
+function upgradeBloggerImageToHD(url = "") {
+  if (!url) return "";
+  let clean = url.trim().replace(/^http:\/\//i, "https://");
+  // Abaikan URL kosong atau data URI
+  if (clean.startsWith("data:")) return "";
+  // Ubah ukuran thumbnail blogger (s72-c, w480-rw, w800-rw, s320, dll) ke w1200-rw
+  clean = clean.replace(
+    /\/(?:s\d+(?:-c|-rw)?|w\d+(?:-h\d+)?(?:-rw|-c)?)\//i,
+    "/w1200-rw/"
+  );
+  return clean;
 }
 
-function xmlEscape(value) {
-  return String(value == null ? '' : value)
-    .replace(/&/g, '\x26amp;')
-    .replace(/</g, '\x26lt;')
-    .replace(/>/g, '\x26gt;')
-    .replace(/"/g, '\x26quot;')
-    .replace(/'/g, '\x26apos;');
+function cleanDuplicateTitle(title = "") {
+  let t = stripHtml(title);
+  // Hilangkan pengulangan frasa "Pintu Utama ... Pintu Utama"
+  t = t.replace(
+    /\b(Pintu Utama)\b(.*?)\b\1\b/i,
+    "$1$2"
+  );
+  // Hilangkan pengulangan 2 kata identik berurutan
+  t = t.replace(/\b(\w+(?:\s+\w+)?)\s+\1\b/gi, "$1");
+  return t.replace(/\s+/g, " ").trim();
 }
 
-function escapeRegex(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function extractJsonLdProduct(html = "") {
+  const regex =
+    /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let match;
+  while ((match = regex.exec(html)) !== null) {
+    try {
+      const parsed = JSON.parse(match[1].trim());
+      if (parsed && parsed["@type"] === "Product") return parsed;
+      if (Array.isArray(parsed?.["@graph"])) {
+        const prod = parsed["@graph"].find((n) => n && n["@type"] === "Product");
+        if (prod) return prod;
+      }
+    } catch (_) {
+      // Abaikan JSON-LD rusak
+    }
+  }
+  return null;
+}
+
+function extractMainProductImage(html = "", jsonLdProduct = null) {
+  // Prioritas 1: image dari JSON-LD Product (paling akurat & HD)
+  if (jsonLdProduct?.image) {
+    const imgs = Array.isArray(jsonLdProduct.image)
+      ? jsonLdProduct.image
+      : [jsonLdProduct.image];
+    const firstValid = imgs.find(
+      (u) => typeof u === "string" && u.trim().startsWith("http")
+    );
+    if (firstValid) return upgradeBloggerImageToHD(firstValid);
+  }
+
+  // Prioritas 2: <img> pertama di dalam .pdp-gallery
+  const galleryMatch = html.match(
+    /<div[^>]*class=["'][^"']*pdp-gallery[^"']*["'][^>]*>[\s\S]*?<img[^>]+src=["']([^"']+)["']/i
+  );
+  if (galleryMatch?.[1]) {
+    return upgradeBloggerImageToHD(galleryMatch[1]);
+  }
+
+  // Prioritas 3: <img> pertama di dalam konten artikel (bukan avatar/icon)
+  const imgMatch = html.match(/<img[^>]+src=["'](https?:\/\/[^"']+)["']/i);
+  if (imgMatch?.[1] && !/icon|logo|avatar/i.test(imgMatch[1])) {
+    return upgradeBloggerImageToHD(imgMatch[1]);
+  }
+
+  return "";
+}
+
+function extractCleanDescription(html = "", jsonLdProduct = null, title = "") {
+  // Prioritas 1: Paragraf .pdp-lead (paling lengkap & tidak terpotong)
+  const leadMatch = html.match(
+    /<p[^>]*class=["'][^"']*pdp-lead[^"']*["'][^>]*>([\s\S]*?)<\/p>/i
+  );
+  if (leadMatch?.[1]) {
+    const text = stripHtml(leadMatch[1]);
+    if (text.length >= 40) return text.slice(0, 4900);
+  }
+
+  // Prioritas 2: description dari JSON-LD Product
+  if (jsonLdProduct?.description) {
+    const text = stripHtml(jsonLdProduct.description);
+    if (text.length >= 40) return text.slice(0, 4900);
+  }
+
+  // Prioritas 3: Teks bersih dari HTML
+  const fallback = stripHtml(html);
+  if (fallback.length >= 40) return fallback.slice(0, 4900);
+
+  return `${title} - Produk furnitur berkualitas langsung dari pengrajin Jepara, ${BRAND_NAME}. Info pengiriman: ${SHIPPING_POLICY_URL} | Info pengembalian: ${RETURN_POLICY_URL}`;
+}
+
+function extractPrice(html = "", jsonLdProduct = null) {
+  const offer = Array.isArray(jsonLdProduct?.offers)
+    ? jsonLdProduct.offers[0]
+    : jsonLdProduct?.offers;
+
+  if (offer?.price) {
+    const num = Number(String(offer.price).replace(/[^\d.]/g, ""));
+    if (!Number.isNaN(num) && num > 0) return `${Math.round(num)} ${CURRENCY}`;
+  }
+
+  // Fallback cari dari tabel spesifikasi HTML (contoh: Rp 77.500.000)
+  const rpMatch = html.match(/Rp\s*([\d.]+)/i);
+  if (rpMatch?.[1]) {
+    const num = Number(rpMatch[1].replace(/\./g, ""));
+    if (!Number.isNaN(num) && num > 0) return `${Math.round(num)} ${CURRENCY}`;
+  }
+
+  return "";
+}
+
+function extractAvailability(html = "", jsonLdProduct = null) {
+  const offer = Array.isArray(jsonLdProduct?.offers)
+    ? jsonLdProduct.offers[0]
+    : jsonLdProduct?.offers;
+  const availUrl = String(offer?.availability || "").toLowerCase();
+
+  if (availUrl.includes("preorder")) return "preorder";
+  if (availUrl.includes("outofstock")) return "out of stock";
+  if (availUrl.includes("instock")) return "in stock";
+
+  if (/pre-?order|custom\s+ukuran|14.{1,5}30\s+hari/i.test(html)) {
+    return "preorder";
+  }
+  return "in stock";
+}
+
+function extractSku(html = "", jsonLdProduct = null, url = "") {
+  if (jsonLdProduct?.sku) return String(jsonLdProduct.sku).trim();
+  const skuMatch = html.match(/\b(SKF-[A-Z0-9-]+)\b/i);
+  if (skuMatch?.[1]) return skuMatch[1].toUpperCase();
+  const slug = url.split("/").pop()?.replace(/\.html$/i, "") || "ITEM";
+  return `SKF-${slug.slice(0, 20).toUpperCase().replace(/[^A-Z0-9]/g, "")}`;
+}
+
+function extractTableSpec(html = "", labelRegex) {
+  const rowRegex = new RegExp(
+    `<tr[^>]*>[\\s\\S]*?<th[^>]*>[^<]*${labelRegex}[^<]*<\\/th>[\\s\\S]*?<td[^>]*>([\\s\\S]*?)<\\/td>`,
+    "i"
+  );
+  const m = html.match(rowRegex);
+  return m?.[1] ? stripHtml(m[1]) : "";
+}
+
+function detectProductType(title = "", category = "") {
+  const combined = `${title} ${category}`.toLowerCase();
+  if (/pintu|kupu tarung|kusen/.test(combined)) return "Furniture > Pintu Kayu Klasik";
+  if (/trembesi|suar|slab|meja makan/.test(combined)) return "Furniture > Meja Kayu Solid";
+  if (/kursi|sofa/.test(combined)) return "Furniture > Kursi & Sofa";
+  if (/lemari|buffet|nakas/.test(combined)) return "Furniture > Lemari & Penyimpanan";
+  if (/dipan|tempat tidur|bed/.test(combined)) return "Furniture > Tempat Tidur";
+  return "Furniture > Mebel Jepara";
+}
+
+async function fetchAllEntries() {
+  const allEntries = [];
+  let startIndex = 1;
+  const maxResults = 150;
+
+  while (true) {
+    const url = `${SITE_URL}/feeds/posts/default?alt=json&max-results=${maxResults}&start-index=${startIndex}`;
+    console.log(`[FETCH] ${url}`);
+    const resp = await fetch(url, { headers: { "User-Agent": USER_AGENT } });
+    if (!resp.ok) {
+      throw new Error(`Gagal mengambil feed Blogger: HTTP ${resp.status}`);
+    }
+    const json = await resp.json();
+    const entries = json?.feed?.entry || [];
+    if (entries.length === 0) break;
+    allEntries.push(...entries);
+    if (entries.length < maxResults) break;
+    startIndex += maxResults;
+  }
+
+  return allEntries;
+}
+
+function buildXmlItem(entry) {
+  const rawTitle = entry?.title?.$t || "";
+  const linkObj = (entry?.link || []).find((l) => l.rel === "alternate");
+  const link = normalizeUrl(linkObj?.href || "");
+  if (!link || /\/p\/|\/search\/label\//i.test(link)) return null;
+
+  const contentHtml = entry?.content?.$t || entry?.summary?.$t || "";
+  const jsonLdProduct = extractJsonLdProduct(contentHtml);
+
+  const title = cleanDuplicateTitle(jsonLdProduct?.name || rawTitle);
+  if (!title) return null;
+
+  // Ambil gambar HD dari konten/JSON-LD (TIDAK pakai entry.media$thumbnail)
+  const imageLink = extractMainProductImage(contentHtml, jsonLdProduct);
+  if (!imageLink) return null;
+
+  const price = extractPrice(contentHtml, jsonLdProduct);
+  if (!price) return null;
+
+  const id = extractSku(contentHtml, jsonLdProduct, link);
+  const description = extractCleanDescription(contentHtml, jsonLdProduct, title);
+  const availability = extractAvailability(contentHtml, jsonLdProduct);
+  const material =
+    jsonLdProduct?.material ||
+    extractTableSpec(contentHtml, "Material(?:\\s+Utama)?") ||
+    "";
+  const color =
+    jsonLdProduct?.color || extractTableSpec(contentHtml, "Warna") || "";
+  const category =
+    jsonLdProduct?.category ||
+    (entry?.category || []).map((c) => c.term).join(", ");
+  const productType = detectProductType(title, category);
+
+  const lines = [
+    "    <item>",
+    `      <g:id>${escapeXml(id)}</g:id>`,
+    `      <g:title>${escapeXml(title.slice(0, 150))}</g:title>`,
+    `      <g:description>${escapeXml(description)}</g:description>`,
+    `      <g:link>${escapeXml(link)}</g:link>`,
+    `      <g:image_link>${escapeXml(imageLink)}</g:image_link>`,
+    `      <g:availability>${escapeXml(availability)}</g:availability>`,
+    `      <g:price>${escapeXml(price)}</g:price>`,
+    `      <g:brand>${escapeXml(BRAND_NAME)}</g:brand>`,
+    `      <g:mpn>${escapeXml(id)}</g:mpn>`,
+    `      <g:condition>new</g:condition>`,
+    `      <g:identifier_exists>no</g:identifier_exists>`,
+    `      <g:product_type>${escapeXml(productType)}</g:product_type>`,
+    `      <g:google_product_category>Furniture</g:google_product_category>`,
+  ];
+
+  if (material) lines.push(`      <g:material>${escapeXml(material)}</g:material>`);
+  if (color) lines.push(`      <g:color>${escapeXml(color)}</g:color>`);
+
+  lines.push(
+    "      <g:shipping>",
+    "        <g:country>ID</g:country>",
+    "        <g:service>Ekspedisi Khusus Mebel</g:service>",
+    "        <g:price>0 IDR</g:price>",
+    "      </g:shipping>",
+    "      <g:shipping_label>custom-furniture</g:shipping_label>",
+    "      <g:return_policy_label>non-returnable-custom</g:return_policy_label>",
+    "    </item>"
+  );
+
+  return lines.join("\n");
+}
+
+async function main() {
+  const entries = await fetchAllEntries();
+  console.log(`[INFO] Total postingan ditemukan: ${entries.length}`);
+
+  const items = [];
+  const seenIds = new Set();
+
+  for (const entry of entries) {
+    const xmlItem = buildXmlItem(entry);
+    if (!xmlItem) continue;
+    const idMatch = xmlItem.match(/<g:id>([^<]+)<\/g:id>/);
+    const itemId = idMatch ? idMatch[1] : "";
+    if (itemId && seenIds.has(itemId)) continue;
+    if (itemId) seenIds.add(itemId);
+    items.push(xmlItem);
+  }
+
+  const rss = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<rss xmlns:g="http://base.google.com/ns/1.0" version="2.0">',
+    "  <channel>",
+    `    <title>${escapeXml(BRAND_NAME)} - Google Shopping Feed</title>`,
+    `    <link>${escapeXml(SITE_URL)}</link>`,
+    `    <description>Katalog produk resmi ${escapeXml(BRAND_NAME)} Jepara. Kebijakan pengiriman: ${escapeXml(SHIPPING_POLICY_URL)} | Kebijakan pengembalian: ${escapeXml(RETURN_POLICY_URL)}</description>`,
+    ...items,
+    "  </channel>",
+    "</rss>",
+    "",
+  ].join("\n");
+
+  for (const outPath of OUTPUT_PATHS) {
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, rss, "utf8");
+    console.log(`[OK] Feed ditulis: ${outPath} (${items.length} produk)`);
+  }
 }
 
 main().catch((err) => {
-  console.error(err);
+  console.error("[ERROR]", err);
   process.exit(1);
 });
