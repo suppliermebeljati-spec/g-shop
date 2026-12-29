@@ -1,14 +1,6 @@
 /**
- * Google Shopping Feed Generator - Sultan Klasik Furniture
- * Sumber: Sitemap XML https://www.furnituresultan.com/
- * Fitur:
- * - Crawl sitemap index & sitemap anak (mendukung ribuan URL)
- * - Fetch HTML produk dengan concurrency pool, timeout, dan retry
- * - Mengambil gambar HD (w1200-rw) dari JSON-LD Product / .pdp-gallery (BUKAN thumbnail s72-c)
- * - Mengambil deskripsi utuh dari .pdp-lead / JSON-LD Product
- * - Memperbaiki judul dobel kata
- * - Menyertakan label pengiriman & pengembalian custom furniture
- * - Sinkronisasi otomatis ke docs/feed.xml & feed.xml
+ * Google Shopping Feed Generator - Sultan Klasik Furniture (Optimized for GMC)
+ * Sumber: Sitemap XML & feed fallback https://www.furnituresultan.com/
  */
 
 import fs from "node:fs";
@@ -19,6 +11,7 @@ const SITE_URL = "https://www.furnituresultan.com";
 const SITEMAP_SEEDS = [
   `${SITE_URL}/sitemap.xml`,
   `${SITE_URL}/sitemap-pages.xml`,
+  `${SITE_URL}/feeds/posts/default?alt=rss&max-results=500`,
 ];
 
 const BRAND_NAME = "Sultan Klasik Furniture";
@@ -31,10 +24,12 @@ const OUTPUT_PATHS = [
   path.resolve("feed.xml"),
 ];
 
-const CONCURRENCY = Number(process.env.CONCURRENCY || 8);
-const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 20000);
-const MAX_RETRIES = Number(process.env.MAX_RETRIES || 3);
-const MAX_SITEMAP_DEPTH = 3;
+const CONCURRENCY = Number(process.env.CONCURRENCY || 6);
+const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 25000);
+const MAX_RETRIES = Number(process.env.MAX_RETRIES || 4);
+const MAX_SITEMAP_DEPTH = 4;
+const FALLBACK_PRICE_IDR = Number(process.env.FALLBACK_PRICE_IDR || 0); // Opsional: isi >0 jika ingin fallback harga RFQ
+const INCLUDE_SHIPPING_XML = process.env.INCLUDE_SHIPPING_XML !== "false";
 
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -63,6 +58,7 @@ function stripHtml(html = "") {
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
+    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
     .replace(/&amp;/gi, "&")
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
@@ -74,29 +70,39 @@ function normalizeUrl(url = "") {
   if (!url) return "";
   let clean = decodeXmlEntities(url).trim();
   clean = clean.replace(/^http:\/\//i, "https://");
-  clean = clean.replace(/https?:\/\/pintu\.furnituresultan\.com/i, SITE_URL);
-  clean = clean.replace(/https?:\/\/furnituresultan\.com/i, SITE_URL);
-  clean = clean.replace(/[?&]m=1\b/gi, "");
-  clean = clean.replace(/\?$/, "");
-  return clean;
+  clean = clean.replace(/https?:\/\/(?:pintu\.)?furnituresultan\.com/i, SITE_URL);
+  clean = clean.replace(/([?&])m=1(&|$)/i, (_, p1, p2) => (p2 ? p1 : ""));
+  clean = clean.replace(/[?&]$/, "");
+  try {
+    const u = new URL(clean);
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return clean;
+  }
 }
 
 function upgradeBloggerImageToHD(url = "") {
   if (!url) return "";
   let clean = decodeXmlEntities(url).trim().replace(/^http:\/\//i, "https://");
   if (!clean.startsWith("https://") || clean.startsWith("data:")) return "";
+  // Hindari SVG/ikon kecil
+  if (/\.(svg|ico)(\?|$)/i.test(clean)) return "";
   clean = clean.replace(
-    /\/(?:s\d+(?:-c|-rw)?|w\d+(?:-h\d+)?(?:-rw|-c)?)\//i,
+    /\/(?:s\d+(?:-c|-rw)?|w\d+(?:-h\d+)?(?:-rw|-c)?|h\d+(?:-w\d+)?(?:-rw|-c)?)\//i,
     "/w1200-rw/"
   );
   return clean;
 }
 
 function cleanDuplicateTitle(title = "") {
-  let t = stripHtml(title);
-  t = t.replace(/\b(Pintu Utama)\b(.*?)\b\1\b/i, "$1$2");
-  t = t.replace(/\b(\w+(?:\s+\w+)?)\s+\1\b/gi, "$1");
-  return t.replace(/\s+/g, " ").trim();
+  let t = stripHtml(title)
+    .replace(/\s*[-|–—]\s*Sultan Klasik Furniture.*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  // Hapus pengulangan frasa identik bersebelahan (2-5 kata)
+  t = t.replace(/\b((?:\w+\s+){1,4}\w+)\s+\1\b/gi, "$1");
+  return t.trim();
 }
 
 function sleep(ms) {
@@ -112,14 +118,19 @@ async function fetchTextWithRetry(url, retries = MAX_RETRIES) {
       const resp = await fetch(url, {
         headers: {
           "User-Agent": USER_AGENT,
-          Accept: "application/xml,text/xml,text/html,*/*;q=0.8",
+          Accept: "application/xml,text/xml,application/rss+xml,text/html,*/*;q=0.8",
+          "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
         },
+        redirect: "follow",
         signal: controller.signal,
       });
       clearTimeout(timer);
 
+      if (resp.status === 404 || resp.status === 410) return null;
+      if (resp.status === 429 || resp.status >= 500) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
       if (!resp.ok) {
-        if (resp.status === 404) return null;
         throw new Error(`HTTP ${resp.status}`);
       }
       return await resp.text();
@@ -127,7 +138,8 @@ async function fetchTextWithRetry(url, retries = MAX_RETRIES) {
       clearTimeout(timer);
       lastErr = err;
       if (attempt < retries) {
-        await sleep(500 * attempt);
+        const jitter = Math.floor(Math.random() * 250);
+        await sleep(500 * 2 ** (attempt - 1) + jitter);
       }
     }
   }
@@ -136,11 +148,16 @@ async function fetchTextWithRetry(url, retries = MAX_RETRIES) {
 
 function extractLocTags(xml = "") {
   const locs = [];
-  const regex = /<loc\b[^>]*>([\s\S]*?)<\/loc>/gi;
-  let match;
-  while ((match = regex.exec(xml)) !== null) {
-    const normalized = normalizeUrl(match[1]);
-    if (normalized) locs.push(normalized);
+  const patterns = [
+    /<loc\b[^>]*>([\s\S]*?)<\/loc>/gi,
+    /<link\b[^>]*>([^<]+)<\/link>/gi,
+  ];
+  for (const regex of patterns) {
+    let match;
+    while ((match = regex.exec(xml)) !== null) {
+      const normalized = normalizeUrl(match[1]);
+      if (normalized) locs.push(normalized);
+    }
   }
   return locs;
 }
@@ -154,8 +171,9 @@ function isProductUrl(url = "") {
       p === "/" ||
       p.startsWith("/p/") ||
       p.startsWith("/search") ||
+      p.startsWith("/feeds/") ||
       p.includes("sitemap") ||
-      /\.(xml|jpg|jpeg|png|webp|gif|pdf|css|js)$/i.test(p)
+      /\.(xml|jpg|jpeg|png|webp|gif|pdf|css|js|json)$/i.test(p)
     ) {
       return false;
     }
@@ -166,31 +184,31 @@ function isProductUrl(url = "") {
 }
 
 async function collectUrlsFromSitemaps() {
-  const visitedSitemaps = new Set();
+  const visited = new Set();
   const productUrls = new Set();
   const queue = SITEMAP_SEEDS.map((u) => ({ url: normalizeUrl(u), depth: 0 }));
 
   while (queue.length > 0) {
     const { url, depth } = queue.shift();
-    if (!url || visitedSitemaps.has(url) || depth > MAX_SITEMAP_DEPTH) continue;
-    visitedSitemaps.add(url);
+    if (!url || visited.has(url) || depth > MAX_SITEMAP_DEPTH) continue;
+    visited.add(url);
 
     console.log(`[SITEMAP] ${url}`);
-    let xml = null;
+    let body = null;
     try {
-      xml = await fetchTextWithRetry(url, 2);
+      body = await fetchTextWithRetry(url, 2);
     } catch (err) {
       console.warn(`[WARN] Lewati sitemap ${url}: ${err.message}`);
       continue;
     }
-    if (!xml) continue;
+    if (!body) continue;
 
-    const locs = extractLocTags(xml);
-    const isSitemapIndex = /<sitemapindex\b/i.test(xml);
+    const locs = extractLocTags(body);
+    const isIndex = /<sitemapindex\b/i.test(body);
 
     for (const loc of locs) {
-      if (isSitemapIndex || /sitemap.*\.xml(\?|$)/i.test(loc)) {
-        if (!visitedSitemaps.has(loc)) {
+      if (isIndex || /sitemap.*\.xml(\?|$)|\/feeds\//i.test(loc)) {
+        if (!visited.has(loc)) {
           queue.push({ url: loc, depth: depth + 1 });
         }
       } else if (isProductUrl(loc)) {
@@ -203,18 +221,17 @@ async function collectUrlsFromSitemaps() {
 }
 
 function extractTitleFromHtml(html = "") {
-  const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
-  if (h1?.[1]) {
-    const t = stripHtml(h1[1]);
+  const candidates = [
+    html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1],
+    html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1],
+    html.match(/<meta[^>]+name=["']twitter:title["'][^>]+content=["']([^"']+)["']/i)?.[1],
+    html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.split("|")[0],
+  ];
+  for (const raw of candidates) {
+    const t = stripHtml(raw || "");
     if (t) return t;
   }
-  const ogTitle = html.match(
-    /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i
-  );
-  if (ogTitle?.[1]) return stripHtml(ogTitle[1]);
-
-  const titleTag = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  return titleTag?.[1] ? stripHtml(titleTag[1].split("|")[0]) : "";
+  return "";
 }
 
 function extractJsonLdProduct(html = "") {
@@ -224,131 +241,148 @@ function extractJsonLdProduct(html = "") {
   while ((match = regex.exec(html)) !== null) {
     try {
       const parsed = JSON.parse(match[1].trim());
-      const candidates = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.["@graph"])
-          ? parsed["@graph"]
-          : [parsed];
-
-      for (const node of candidates) {
+      const stack = Array.isArray(parsed) ? [...parsed] : [parsed];
+      while (stack.length > 0) {
+        const node = stack.shift();
         if (!node || typeof node !== "object") continue;
-        const type = node["@type"];
-        const isProd =
-          type === "Product" || (Array.isArray(type) && type.includes("Product"));
-        if (isProd) return node;
+        if (Array.isArray(node["@graph"])) stack.push(...node["@graph"]);
+        const t = node["@type"];
+        if (t === "Product" || (Array.isArray(t) && t.includes("Product"))) {
+          return node;
+        }
       }
     } catch {
-      // Abaikan JSON-LD rusak
+      // Abaikan JSON-LD tidak valid
     }
   }
   return null;
 }
 
 function extractMainProductImage(html = "", jsonLdProduct = null) {
+  const candidates = [];
+
   if (jsonLdProduct?.image) {
     const imgs = Array.isArray(jsonLdProduct.image)
       ? jsonLdProduct.image
       : [jsonLdProduct.image];
     for (const item of imgs) {
-      const raw = typeof item === "string" ? item : item?.url || "";
-      const hd = upgradeBloggerImageToHD(raw);
-      if (hd) return hd;
+      candidates.push(typeof item === "string" ? item : item?.url || "");
     }
   }
 
   const galleryMatch = html.match(
-    /<div[^>]*class=["'][^"']*pdp-gallery[^"']*["'][^>]*>[\s\S]*?<img[^>]+(?:data-src|src)=["']([^"']+)["']/i
+    /<(?:div|section)[^>]*class=["'][^"']*pdp-gallery[^"']*["'][^>]*>[\s\S]*?<img[^>]+(?:data-src|data-lazy-src|src)=["']([^"']+)["']/i
   );
-  if (galleryMatch?.[1]) {
-    const hd = upgradeBloggerImageToHD(galleryMatch[1]);
+  if (galleryMatch?.[1]) candidates.push(galleryMatch[1]);
+
+  const metaMatches = [
+    html.match(/<meta[^>]+property=["']og:image(?::secure_url)?["'][^>]+content=["']([^"']+)["']/i)?.[1],
+    html.match(/<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i)?.[1],
+  ];
+  candidates.push(...metaMatches.filter(Boolean));
+
+  for (const imgRegex of [
+    /<img[^>]+data-src=["'](https?:\/\/[^"']+)["']/gi,
+    /<img[^>]+src=["'](https?:\/\/[^"']+)["']/gi,
+  ]) {
+    let m;
+    while ((m = imgRegex.exec(html)) !== null) {
+      if (!/logo|icon|avatar|sprite|banner-ads|pixel|tracking/i.test(m[1])) {
+        candidates.push(m[1]);
+      }
+    }
+  }
+
+  for (const raw of candidates) {
+    const hd = upgradeBloggerImageToHD(raw);
     if (hd) return hd;
   }
-
-  const ogImg = html.match(
-    /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i
-  );
-  if (ogImg?.[1]) {
-    const hd = upgradeBloggerImageToHD(ogImg[1]);
-    if (hd) return hd;
-  }
-
-  const imgMatch = html.match(
-    /<img[^>]+(?:data-src|src)=["'](https?:\/\/[^"']+)["']/i
-  );
-  if (imgMatch?.[1] && !/icon|logo|avatar|sprite/i.test(imgMatch[1])) {
-    return upgradeBloggerImageToHD(imgMatch[1]);
-  }
-
   return "";
 }
 
-function extractCleanDescription(html = "", jsonLdProduct = null, title = "") {
-  const leadMatch = html.match(
+function extractCleanDescription(html = "", jsonLdProduct = null, title = "", specs = {}) {
+  const lead = html.match(
     /<p[^>]*class=["'][^"']*pdp-lead[^"']*["'][^>]*>([\s\S]*?)<\/p>/i
-  );
-  if (leadMatch?.[1]) {
-    const text = stripHtml(leadMatch[1]);
-    if (text.length >= 40) return text.slice(0, 4900);
-  }
-
-  if (jsonLdProduct?.description) {
-    const text = stripHtml(jsonLdProduct.description);
-    if (text.length >= 40) return text.slice(0, 4900);
-  }
-
+  )?.[1];
   const metaDesc = html.match(
     /<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i
-  );
-  if (metaDesc?.[1]) {
-    const text = stripHtml(metaDesc[1]);
-    if (text.length >= 40) return text.slice(0, 4900);
-  }
+  )?.[1];
 
-  return `${title} - Produk furnitur berkualitas langsung dari pengrajin Jepara, ${BRAND_NAME}. Info pengiriman: ${SHIPPING_POLICY_URL} | Info pengembalian: ${RETURN_POLICY_URL}`;
+  const rawDesc =
+    (lead && stripHtml(lead).length >= 30 ? stripHtml(lead) : "") ||
+    (jsonLdProduct?.description && stripHtml(jsonLdProduct.description).length >= 30
+      ? stripHtml(jsonLdProduct.description)
+      : "") ||
+    (metaDesc ? stripHtml(metaDesc) : "");
+
+  const specParts = [];
+  if (specs.material) specParts.push(`Material: ${specs.material}`);
+  if (specs.color) specParts.push(`Finishing: ${specs.color}`);
+
+  const base =
+    rawDesc ||
+    `${title} - Furnitur kayu solid khas Jepara dari ${BRAND_NAME}.`;
+  const suffix = specParts.length ? ` (${specParts.join(", ")})` : "";
+  const policy = ` Pengiriman: ${SHIPPING_POLICY_URL} | Pengembalian: ${RETURN_POLICY_URL}`;
+
+  return `${base}${suffix}.${policy}`.replace(/\.\./g, ".").slice(0, 4900);
+}
+
+function parseRupiahNumber(raw) {
+  if (raw === undefined || raw === null) return 0;
+  if (typeof raw === "number") return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+  const s = String(raw).trim();
+  // Format Indonesia: 12.500.000 atau 12.500.000,00
+  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(s)) {
+    return Math.round(Number(s.split(",")[0].replace(/\./g, "")));
+  }
+  const digits = s.replace(/[^\d]/g, "");
+  const n = Number(digits);
+  return Number.isFinite(n) && n >= 1000 ? Math.round(n) : 0;
 }
 
 function extractPrice(html = "", jsonLdProduct = null) {
-  const offer = Array.isArray(jsonLdProduct?.offers)
-    ? jsonLdProduct.offers[0]
-    : jsonLdProduct?.offers;
+  const offersRaw = jsonLdProduct?.offers;
+  const offer = Array.isArray(offersRaw)
+    ? offersRaw[0]
+    : offersRaw?.priceSpecification || offersRaw;
 
-  const rawPrice = offer?.price ?? offer?.lowPrice;
-  if (rawPrice !== undefined && rawPrice !== null) {
-    const num = Number(String(rawPrice).replace(/[^\d.]/g, ""));
-    if (!Number.isNaN(num) && num > 0) return `${Math.round(num)} ${CURRENCY}`;
+  const ldPrice = parseRupiahNumber(offer?.price ?? offer?.lowPrice);
+  if (ldPrice > 0) return `${ldPrice} ${CURRENCY}`;
+
+  const microPrice = html.match(
+    /itemprop=["']price["'][^>]*content=["']([^"']+)["']/i
+  )?.[1];
+  const parsedMicro = parseRupiahNumber(microPrice);
+  if (parsedMicro > 0) return `${parsedMicro} ${CURRENCY}`;
+
+  const rpMatches = [...html.matchAll(/(?:Rp\.?|IDR)\s*([\d.,]+)/gi)];
+  for (const m of rpMatches) {
+    const val = parseRupiahNumber(m[1]);
+    if (val >= 10000) return `${val} ${CURRENCY}`;
   }
 
-  const rpMatch = html.match(/Rp\s*([\d.]+)/i);
-  if (rpMatch?.[1]) {
-    const num = Number(rpMatch[1].replace(/\./g, ""));
-    if (!Number.isNaN(num) && num > 0) return `${Math.round(num)} ${CURRENCY}`;
-  }
-
+  if (FALLBACK_PRICE_IDR > 0) return `${Math.round(FALLBACK_PRICE_IDR)} ${CURRENCY}`;
   return "";
 }
 
 function extractAvailability(html = "", jsonLdProduct = null) {
-  const offer = Array.isArray(jsonLdProduct?.offers)
-    ? jsonLdProduct.offers[0]
-    : jsonLdProduct?.offers;
-  const availUrl = String(offer?.availability || "").toLowerCase();
+  const offersRaw = jsonLdProduct?.offers;
+  const offer = Array.isArray(offersRaw) ? offersRaw[0] : offersRaw;
+  const avail = String(offer?.availability || "").toLowerCase();
 
-  if (availUrl.includes("preorder")) return "preorder";
-  if (availUrl.includes("outofstock")) return "out of stock";
-  if (availUrl.includes("instock")) return "in stock";
-
-  if (/pre-?order|custom\s+ukuran|14.{1,5}30\s+hari/i.test(html)) {
-    return "preorder";
-  }
+  if (avail.includes("outofstock")) return "out of stock";
+  if (avail.includes("preorder") || avail.includes("backorder")) return "preorder";
+  if (avail.includes("instock")) return "in stock";
+  if (/pre-?order|custom\s+ukuran|14.{1,8}30\s+hari/i.test(html)) return "preorder";
   return "in stock";
 }
 
 function extractSku(html = "", jsonLdProduct = null, url = "") {
-  if (jsonLdProduct?.sku) return String(jsonLdProduct.sku).trim();
+  if (jsonLdProduct?.sku) return String(jsonLdProduct.sku).trim().slice(0, 50);
   const skuMatch = html.match(/\b(SKF-[A-Z0-9-]+)\b/i);
-  if (skuMatch?.[1]) return skuMatch[1].toUpperCase();
+  if (skuMatch?.[1]) return skuMatch[1].toUpperCase().slice(0, 50);
 
-  // Hash pendek mencegah tabrakan ID antar URL produk yang mirip
   const hash = crypto.createHash("sha1").update(url).digest("hex").slice(0, 8).toUpperCase();
   const slug =
     url
@@ -356,14 +390,14 @@ function extractSku(html = "", jsonLdProduct = null, url = "") {
       .pop()
       ?.replace(/\.html$/i, "")
       .replace(/[^a-z0-9]+/gi, "-")
-      .slice(0, 18)
+      .slice(0, 16)
       .toUpperCase() || "ITEM";
-  return `SKF-${slug}-${hash}`;
+  return `SKF-${slug}-${hash}`.slice(0, 50);
 }
 
 function extractTableSpec(html = "", labelRegex) {
   const rowRegex = new RegExp(
-    `<tr[^>]*>[\\s\\S]*?<th[^>]*>[^<]*${labelRegex}[^<]*<\\/th>[\\s\\S]*?<td[^>]*>([\\s\\S]*?)<\\/td>`,
+    `<tr[^>]*>[\\s\\S]*?<t[hd][^>]*>[^<]*${labelRegex}[^<]*<\\/t[hd]>[\\s\\S]*?<td[^>]*>([\\s\\S]*?)<\\/td>`,
     "i"
   );
   const m = html.match(rowRegex);
@@ -380,24 +414,38 @@ function detectProductType(title = "", category = "") {
   return "Furniture > Mebel Jepara";
 }
 
-function buildXmlItemFromHtml(url, html) {
+function buildXmlItemFromHtml(url, html, stats) {
   const jsonLdProduct = extractJsonLdProduct(html);
   const rawTitle = jsonLdProduct?.name || extractTitleFromHtml(html);
   const title = cleanDuplicateTitle(rawTitle);
-  if (!title) return null;
+  if (!title) {
+    stats.skippedNoTitle++;
+    return null;
+  }
 
   const imageLink = extractMainProductImage(html, jsonLdProduct);
-  if (!imageLink) return null;
+  if (!imageLink) {
+    stats.skippedNoImage++;
+    return null;
+  }
 
   const price = extractPrice(html, jsonLdProduct);
-  if (!price) return null;
+  if (!price) {
+    stats.skippedNoPrice++;
+    return null;
+  }
 
   const id = extractSku(html, jsonLdProduct, url);
-  const description = extractCleanDescription(html, jsonLdProduct, title);
   const availability = extractAvailability(html, jsonLdProduct);
   const material =
-    jsonLdProduct?.material || extractTableSpec(html, "Material(?:\\s+Utama)?") || "";
-  const color = jsonLdProduct?.color || extractTableSpec(html, "Warna") || "";
+    jsonLdProduct?.material || extractTableSpec(html, "Material(?:\\s+Utama)?|Bahan") || "";
+  const color =
+    jsonLdProduct?.color || extractTableSpec(html, "Warna|Finishing") || "";
+  const description = extractCleanDescription(html, jsonLdProduct, title, {
+    material,
+    color,
+  });
+
   const category = Array.isArray(jsonLdProduct?.category)
     ? jsonLdProduct.category.join(", ")
     : jsonLdProduct?.category || "";
@@ -417,18 +465,23 @@ function buildXmlItemFromHtml(url, html) {
     `      <g:condition>new</g:condition>`,
     `      <g:identifier_exists>no</g:identifier_exists>`,
     `      <g:product_type>${escapeXml(productType)}</g:product_type>`,
-    `      <g:google_product_category>Furniture</g:google_product_category>`,
+    `      <g:google_product_category>994</g:google_product_category>`,
   ];
 
-  if (material) lines.push(`      <g:material>${escapeXml(material)}</g:material>`);
-  if (color) lines.push(`      <g:color>${escapeXml(color)}</g:color>`);
+  if (material) lines.push(`      <g:material>${escapeXml(material.slice(0, 200))}</g:material>`);
+  if (color) lines.push(`      <g:color>${escapeXml(color.slice(0, 100))}</g:color>`);
+
+  if (INCLUDE_SHIPPING_XML) {
+    lines.push(
+      "      <g:shipping>",
+      "        <g:country>ID</g:country>",
+      "        <g:service>Ekspedisi Khusus Mebel</g:service>",
+      "        <g:price>0 IDR</g:price>",
+      "      </g:shipping>"
+    );
+  }
 
   lines.push(
-    "      <g:shipping>",
-    "        <g:country>ID</g:country>",
-    "        <g:service>Ekspedisi Khusus Mebel</g:service>",
-    "        <g:price>0 IDR</g:price>",
-    "      </g:shipping>",
     "      <g:shipping_label>custom-furniture</g:shipping_label>",
     "      <g:return_policy_label>non-returnable-custom</g:return_policy_label>",
     "    </item>"
@@ -444,8 +497,7 @@ async function runPool(items, concurrency, worker) {
   async function next() {
     while (index < items.length) {
       const currentIndex = index++;
-      const item = items[currentIndex];
-      const res = await worker(item, currentIndex);
+      const res = await worker(items[currentIndex], currentIndex);
       if (res) results.push(res);
     }
   }
@@ -459,8 +511,17 @@ async function runPool(items, concurrency, worker) {
 }
 
 async function main() {
+  const stats = {
+    fetchedOk: 0,
+    fetchFailed: 0,
+    skippedNoTitle: 0,
+    skippedNoImage: 0,
+    skippedNoPrice: 0,
+    duplicates: 0,
+  };
+
   const urls = await collectUrlsFromSitemaps();
-  console.log(`[INFO] Total URL produk unik dari sitemap: ${urls.length}`);
+  console.log(`[INFO] Total URL kandidat produk: ${urls.length}`);
 
   let processed = 0;
   const seenIds = new Set();
@@ -473,17 +534,26 @@ async function main() {
       if (processed % 100 === 0 || processed === urls.length) {
         console.log(`[PROGRESS] ${processed}/${urls.length} halaman diproses`);
       }
-      if (!html) return null;
-      return buildXmlItemFromHtml(url, html);
+      if (!html) {
+        stats.fetchFailed++;
+        return null;
+      }
+      stats.fetchedOk++;
+      return buildXmlItemFromHtml(url, html, stats);
     } catch (err) {
       processed++;
-      console.warn(`[WARN] Gagal memproses ${url}: ${err.message}`);
+      stats.fetchFailed++;
+      console.warn(`[WARN] Gagal fetch ${url}: ${err.message}`);
       return null;
     }
   });
 
   for (const entry of built) {
-    if (!entry || seenIds.has(entry.id)) continue;
+    if (!entry) continue;
+    if (seenIds.has(entry.id)) {
+      stats.duplicates++;
+      continue;
+    }
     seenIds.add(entry.id);
     items.push(entry.xml);
   }
@@ -506,6 +576,8 @@ async function main() {
     fs.writeFileSync(outPath, rss, "utf8");
     console.log(`[OK] Feed ditulis: ${outPath} (${items.length} produk)`);
   }
+
+  console.log("[SUMMARY]", JSON.stringify({ totalFeedItems: items.length, ...stats }));
 }
 
 main().catch((err) => {
