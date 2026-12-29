@@ -2,13 +2,17 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 const SITE_URL = (process.env.SITE_URL || 'https://www.furnituresultan.com').replace(/\/+$/, '');
-const CONCURRENCY = Math.max(1, Number(process.env.FEED_CONCURRENCY || 2));
-const DELAY_MS = Math.max(0, Number(process.env.FEED_DELAY_MS || 600));
-const MAX_RETRIES = Math.max(1, Number(process.env.FEED_MAX_RETRIES || 5));
-const CACHE_FILE = process.env.FEED_CACHE_FILE || '.cache/feed-pages.json';
 const OUT_DIR = process.env.FEED_OUT_DIR || 'docs';
+const CACHE_FILE = process.env.FEED_CACHE_FILE || '.cache/feed-pages.json';
 const DEFAULT_BRAND = 'Sultan Klasik Furniture';
-const USE_RSS_FALLBACK = process.env.FEED_RSS_FALLBACK !== '0';
+
+const INITIAL_CONCURRENCY = Math.max(1, Number(process.env.FEED_CONCURRENCY || 8));
+const MAX_CONCURRENCY = Math.max(INITIAL_CONCURRENCY, Number(process.env.FEED_MAX_CONCURRENCY || 16));
+const BASE_DELAY_MS = Math.max(0, Number(process.env.FEED_DELAY_MS || 120));
+const MAX_RETRIES = Math.max(1, Number(process.env.FEED_MAX_RETRIES || 5));
+const HTML_ENRICH = process.env.FEED_HTML_ENRICH !== '0';
+const FALLBACK_PRICE_IDR = Math.max(0, Number(process.env.FEED_FALLBACK_PRICE_IDR || 0));
+const SHIPPING_PRICE_IDR = Math.max(0, Number(process.env.FEED_SHIPPING_PRICE_IDR || 0));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -36,219 +40,322 @@ function stripHtml(html = '') {
 
 function toHdImage(url = '') {
   if (!url) return '';
-  if (/googleusercontent|bp\.blogspot/.test(url)) {
-    return url
+  let u = String(url).trim();
+  if (u.startsWith('http://')) u = 'https://' + u.slice(7);
+  if (/googleusercontent|bp\.blogspot/.test(u)) {
+    u = u
       .replace(/=(s|w)\d+[^&]*/i, '=w1200-rw')
       .replace(/\/(s\d+|w\d+(?:-h\d+)?[^/]*?)(-rw)?\//i, '/w1200-rw/');
   }
-  return url;
+  return u;
 }
 
-async function fetchWithRetry(url, { retries = MAX_RETRIES, baseDelay = 700, timeoutMs = 15000 } = {}) {
+function isValidImageUrl(url = '') {
+  return /^https:\/\/[^\s"'<>]+$/i.test(url) && !/data:image|blank\.gif|spacer/i.test(url);
+}
+
+function normalizeIsoDate(raw = '') {
+  const s = String(raw || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const d = new Date(s);
+  if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+  return '';
+}
+
+function detectMaterial(text = '') {
+  const t = text.toLowerCase();
+  const found = [];
+  if (/\b(suar|trembesi)\b/.test(t)) found.push('Suar Trembesi Solid');
+  if (/\bjati\b/.test(t)) found.push('Kayu Jati Perhutani');
+  if (/\bmahoni\b/.test(t)) found.push('Kayu Mahoni Oven');
+  return found.length ? found.join(' / ') : 'Kayu Jati, Mahoni & Suar Trembesi';
+}
+
+function isProductUrl(url = '') {
+  if (!url.startsWith(SITE_URL)) return false;
+  if (/\/p\/|\/search\/|\?q=|\/feeds\//.test(url)) return false;
+  return /\.html$/i.test(url);
+}
+
+class AdaptiveLimiter {
+  constructor(initial, max) {
+    this.limit = initial;
+    this.max = max;
+    this.active = 0;
+    this.queue = [];
+    this.streakOk = 0;
+    this.cooldownUntil = 0;
+  }
+
+  async acquire() {
+    const now = Date.now();
+    if (now < this.cooldownUntil) {
+      await sleep(this.cooldownUntil - now);
+    }
+    if (this.active < this.limit) {
+      this.active++;
+      return;
+    }
+    await new Promise((resolve) => this.queue.push(resolve));
+    this.active++;
+  }
+
+  release() {
+    this.active = Math.max(0, this.active - 1);
+    while (this.active < this.limit && this.queue.length > 0) {
+      const next = this.queue.shift();
+      next();
+    }
+  }
+
+  recordSuccess() {
+    this.streakOk++;
+    if (this.streakOk >= 60 && this.limit < this.max) {
+      this.limit++;
+      this.streakOk = 0;
+    }
+  }
+
+  recordThrottle(retryAfterSec = 0) {
+    this.streakOk = 0;
+    this.limit = Math.max(1, Math.floor(this.limit / 2));
+    const waitMs = retryAfterSec > 0 ? retryAfterSec * 1000 : 2500;
+    this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + Math.min(waitMs, 20000));
+  }
+}
+
+async function fetchText(url, limiter, { retries = MAX_RETRIES, timeoutMs = 15000 } = {}) {
   for (let attempt = 0; attempt <= retries; attempt++) {
+    await limiter.acquire();
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const res = await fetch(url, {
         signal: ctrl.signal,
         headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; SultanFeedBot/1.0; +' + SITE_URL + '/)',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+          'User-Agent': 'Mozilla/5.0 (compatible; SultanFeedBot/2.0; +' + SITE_URL + '/)',
+          'Accept': 'text/html,application/xhtml+xml,application/xml,application/json;q=0.9,*/*;q=0.8'
         }
       });
       clearTimeout(timer);
+      limiter.release();
 
-      if (res.ok) return await res.text();
+      if (res.ok) {
+        limiter.recordSuccess();
+        return await res.text();
+      }
 
       if (res.status === 429 || res.status === 503 || res.status >= 500) {
-        const retryAfter = Number(res.headers.get('retry-after'));
-        const waitMs = Number.isFinite(retryAfter) && retryAfter > 0
-          ? retryAfter * 1000
-          : baseDelay * Math.pow(2, attempt) + Math.floor(Math.random() * 400);
+        const ra = Number(res.headers.get('retry-after'));
+        limiter.recordThrottle(Number.isFinite(ra) ? ra : 0);
+        const waitMs = (Number.isFinite(ra) && ra > 0 ? ra * 1000 : 600 * Math.pow(2, attempt)) + Math.floor(Math.random() * 300);
         if (attempt < retries) {
-          await sleep(Math.min(waitMs, 30000));
+          await sleep(Math.min(waitMs, 25000));
           continue;
         }
       }
       throw new Error(`HTTP ${res.status}`);
     } catch (err) {
       clearTimeout(timer);
+      limiter.release();
       if (attempt === retries) throw err;
-      const waitMs = baseDelay * Math.pow(2, attempt) + Math.floor(Math.random() * 400);
-      await sleep(Math.min(waitMs, 30000));
+      await sleep(Math.min(600 * Math.pow(2, attempt) + Math.floor(Math.random() * 300), 25000));
     }
   }
+}
+
+async function fetchBloggerFeedAll(limiter) {
+  const map = new Map();
+  const maxResults = 150;
+  let startIndex = 1;
+
+  while (true) {
+    const endpoint = `${SITE_URL}/feeds/posts/default?alt=json&start-index=${startIndex}&max-results=${maxResults}`;
+    try {
+      const raw = await fetchText(endpoint, limiter, { retries: 3 });
+      const data = JSON.parse(raw);
+      const entries = data?.feed?.entry || [];
+      if (!entries.length) break;
+
+      for (const e of entries) {
+        const linkObj = (e.link || []).find((l) => l.rel === 'alternate');
+        const link = linkObj?.href?.trim() || '';
+        if (!link || !isProductUrl(link)) continue;
+
+        const title = stripHtml(e.title?.$t || '');
+        const contentHtml = e.content?.$t || e.summary?.$t || '';
+        const bodyImgs = Array.from(contentHtml.matchAll(/<img[^>]+src=["']([^"']+)["']/gi))
+          .map((m) => toHdImage(m[1]))
+          .filter(isValidImageUrl);
+
+        const thumb = e['media$thumbnail']?.url ? toHdImage(e['media$thumbnail'].url) : '';
+        const images = Array.from(new Set([thumb, ...bodyImgs].filter(isValidImageUrl))).slice(0, 10);
+        const pubDate = normalizeIsoDate(e.published?.$t || e.updated?.$t || '');
+        const labels = (e.category || []).map((c) => c.term).filter(Boolean);
+        const textDesc = stripHtml(contentHtml);
+
+        map.set(link, {
+          id: link.replace(/[^a-zA-Z0-9_-]/g, '_').slice(-48),
+          link,
+          title,
+          description: textDesc,
+          images,
+          labels,
+          published: pubDate,
+          priceIdr: 0,
+          availability: 'preorder',
+          availabilityDate: pubDate,
+          material: detectMaterial(`${title} ${labels.join(' ')} ${textDesc}`)
+        });
+      }
+
+      const total = Number(data?.feed?.openSearch$totalResults?.$t || 0);
+      startIndex += entries.length;
+      if (total && startIndex > total) break;
+      if (entries.length < maxResults) break;
+    } catch (err) {
+      console.warn(`[WARN] Feed JSON stop di start-index=${startIndex}: ${err.message}`);
+      break;
+    }
+  }
+
+  console.log(`[FEED-JSON] Terambil ${map.size} produk cepat dari Blogger API`);
+  return map;
 }
 
 function extractLocs(xml = '') {
-  const urls = [];
+  const out = [];
   const re = /<loc>\s*([^<]+?)\s*<\/loc>/gi;
   let m;
-  while ((m = re.exec(xml)) !== null) {
-    urls.push(m[1].trim());
-  }
-  return urls;
+  while ((m = re.exec(xml)) !== null) out.push(m[1].trim());
+  return out;
 }
 
-function isProductCandidate(url = '') {
-  if (!url.startsWith(SITE_URL)) return false;
-  if (/\/p\/|\/search\/|\?q=|\/feeds\//.test(url)) return false;
-  return /\.html$/i.test(url);
-}
+async function collectSitemapUrls(limiter) {
+  const roots = [`${SITE_URL}/sitemap.xml`, `${SITE_URL}/sitemap-pages.xml`];
+  const seen = new Set();
+  const urls = new Set();
 
-async function collectSitemapUrls() {
-  const roots = [
-    `${SITE_URL}/sitemap.xml`,
-    `${SITE_URL}/sitemap-pages.xml`,
-    `${SITE_URL}/feeds/posts/default?alt=rss&max-results=500`
-  ];
-  const seenSitemaps = new Set();
-  const candidates = new Set();
-  const rssFallbackMap = new Map();
-
-  async function parseRssFallback(rssXml) {
-    const items = rssXml.split(/<item>/i).slice(1);
-    for (const raw of items) {
-      const link = (raw.match(/<link>\s*([^<]+?)\s*<\/link>/i) || [])[1]?.trim();
-      if (!link || !isProductCandidate(link)) continue;
-      const title = stripHtml((raw.match(/<title>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?\s*<\/title>/i) || [])[1] || '');
-      const desc = stripHtml((raw.match(/<description>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?\s*<\/description>/i) || [])[1] || '');
-      const thumb = (raw.match(/<media:thumbnail[^>]+url=["']([^"']+)["']/i) || [])[1] || '';
-      const pubDate = (raw.match(/<pubDate>\s*([^<]+?)\s*<\/pubDate>/i) || [])[1] || '';
-      candidates.add(link);
-      rssFallbackMap.set(link, {
-        id: link,
-        link,
-        title,
-        description: desc.slice(0, 4800),
-        image_link: toHdImage(thumb),
-        price: '',
-        availability: 'preorder',
-        availability_date: pubDate ? new Date(pubDate).toISOString().slice(0, 10) : '',
-        brand: DEFAULT_BRAND,
-        condition: 'new'
-      });
-    }
-  }
-
-  for (const root of roots) {
-    if (seenSitemaps.has(root)) continue;
-    seenSitemaps.add(root);
-    console.log(`[SITEMAP] ${root}`);
+  for (const r of roots) {
+    if (seen.has(r)) continue;
+    seen.add(r);
     try {
-      const xml = await fetchWithRetry(root, { retries: 3 });
-      if (root.includes('alt=rss')) {
-        await parseRssFallback(xml);
-        continue;
-      }
-      const locs = extractLocs(xml);
-      for (const loc of locs) {
-        if (/sitemap\.xml\?page=\d+/i.test(loc) && !seenSitemaps.has(loc)) {
-          seenSitemaps.add(loc);
-          console.log(`[SITEMAP] ${loc}`);
+      const xml = await fetchText(r, limiter, { retries: 3 });
+      for (const loc of extractLocs(xml)) {
+        if (/sitemap\.xml\?page=\d+/i.test(loc) && !seen.has(loc)) {
+          seen.add(loc);
           try {
-            const subXml = await fetchWithRetry(loc, { retries: 3 });
-            for (const u of extractLocs(subXml)) {
-              if (isProductCandidate(u)) candidates.add(u);
-            }
-          } catch (e) {
-            console.warn(`[WARN] Gagal sub-sitemap ${loc}: ${e.message}`);
-          }
-        } else if (isProductCandidate(loc)) {
-          candidates.add(loc);
+            const sub = await fetchText(loc, limiter, { retries: 3 });
+            for (const u of extractLocs(sub)) if (isProductUrl(u)) urls.add(u);
+          } catch {}
+        } else if (isProductUrl(loc)) {
+          urls.add(loc);
         }
       }
-    } catch (e) {
-      console.warn(`[WARN] Gagal sitemap ${root}: ${e.message}`);
-    }
+    } catch {}
   }
-
-  return { urls: Array.from(candidates), rssFallbackMap };
+  return Array.from(urls);
 }
 
-function parseProductFromHtml(url, html) {
-  const ldBlocks = [];
-  const ldRe = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
-  let m;
-  while ((m = ldRe.exec(html)) !== null) {
-    ldBlocks.push(m[1].trim());
-  }
+function enrichFromHtml(baseItem, html, url) {
+  const item = { ...baseItem, link: url };
+  const ldBlocks = Array.from(html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)).map((m) => m[1]);
 
   let product = null;
   for (const block of ldBlocks) {
     try {
-      const json = JSON.parse(block);
-      const graph = Array.isArray(json['@graph']) ? json['@graph'] : [json];
-      for (const node of graph) {
-        if (node && node['@type'] === 'Product') {
-          product = node;
-          break;
-        }
-      }
+      const parsed = JSON.parse(block);
+      const graph = Array.isArray(parsed['@graph']) ? parsed['@graph'] : [parsed];
+      product = graph.find((n) => n && n['@type'] === 'Product') || null;
       if (product) break;
     } catch {}
   }
 
-  const titleMeta = (html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) || [])[1] || '';
-  const descMeta = (html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i) || [])[1] || '';
-  const imgMeta = (html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) || [])[1] || '';
+  const ogTitle = (html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) || [])[1] || '';
+  const ogDesc = (html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i) || [])[1] || '';
+  const ogImg = (html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) || [])[1] || '';
+
+  if (product?.name) item.title = stripHtml(product.name);
+  else if (!item.title && ogTitle) item.title = stripHtml(ogTitle);
+
+  if (product?.sku) item.id = String(product.sku).slice(0, 50);
+
+  const ldDesc = stripHtml(product?.description || '');
+  const metaDesc = stripHtml(ogDesc);
+  if (ldDesc.length > (item.description || '').length) item.description = ldDesc;
+  else if (!item.description && metaDesc) item.description = metaDesc;
+
+  const ldImgs = Array.isArray(product?.image) ? product.image : product?.image ? [product.image] : [];
+  const mergedImgs = Array.from(new Set([...ldImgs, toHdImage(ogImg), ...(item.images || [])].map(toHdImage).filter(isValidImageUrl))).slice(0, 10);
+  item.images = mergedImgs;
 
   const offer = product?.offers ? (Array.isArray(product.offers) ? product.offers[0] : product.offers) : null;
-  const rawPrice = offer?.price ?? '';
-  const numPrice = Number(String(rawPrice).replace(/[^\d]/g, ''));
-  const priceStr = numPrice > 0 ? `${numPrice} IDR` : '';
-
-  const availRaw = String(offer?.availability || '').toLowerCase();
-  const availability = availRaw.includes('instock')
-    ? 'in stock'
-    : availRaw.includes('outofstock')
-      ? 'out of stock'
-      : 'preorder';
-
-  const availabilityDate =
-    offer?.availabilityStarts ||
-    offer?.availabilityDate ||
-    offer?.availability_date ||
-    product?.availabilityStarts ||
-    '';
-
-  const imgs = Array.isArray(product?.image)
-    ? product.image
-    : product?.image
-      ? [product.image]
-      : imgMeta
-        ? [imgMeta]
-        : [];
-  const mainImg = toHdImage(imgs[0] || imgMeta || '');
-  const extraImgs = imgs.slice(1, 10).map((u) => toHdImage(u)).filter(Boolean);
-
-  const seoSuffix = ' Diproduksi oleh Sultan Klasik Furniture Jepara — spesialis furniture klasik mewah, suar, trembesi solid, kayu jati, dan mahoni pilihan sejak 2004.';
-  let description = stripHtml(product?.description || descMeta || titleMeta || '');
-  if (!/klasik/i.test(description) || !/suar/i.test(description) || !/trembesi/i.test(description)) {
-    description = (description + seoSuffix).trim();
+  if (offer?.price) {
+    const p = Number(String(offer.price).replace(/[^\d]/g, ''));
+    if (p > 0) item.priceIdr = p;
   }
 
+  const availRaw = String(offer?.availability || '').toLowerCase();
+  if (availRaw.includes('instock')) item.availability = 'in stock';
+  else if (availRaw.includes('outofstock')) item.availability = 'out of stock';
+  else item.availability = 'preorder';
+
+  const dateFromLd = normalizeIsoDate(offer?.availabilityStarts || offer?.availabilityDate || offer?.availability_date || product?.availabilityStarts || '');
+  if (dateFromLd) item.availabilityDate = dateFromLd;
+
+  item.material = detectMaterial(`${item.title} ${(item.labels || []).join(' ')} ${item.description}`);
+  return item;
+}
+
+function finalizeMerchantItem(raw, fallbackDate) {
+  const title = stripHtml(raw.title || '').slice(0, 150);
+  const image = (raw.images || []).find(isValidImageUrl) || '';
+  if (!title || !image) return null;
+
+  const seoTail = ' Diproduksi oleh Sultan Klasik Furniture Jepara — spesialis furniture klasik mewah, suar, trembesi solid, kayu jati, dan mahoni pilihan sejak 2004.';
+  let desc = stripHtml(raw.description || title);
+  if (!/klasik/i.test(desc) || !/suar/i.test(desc) || !/trembesi/i.test(desc) || !/jati/i.test(desc) || !/mahoni/i.test(desc)) {
+    desc = `${desc}${seoTail}`.trim();
+  }
+  desc = desc.slice(0, 4800);
+
+  const availability = ['in stock', 'out of stock', 'preorder', 'backorder'].includes(raw.availability)
+    ? raw.availability
+    : 'preorder';
+
+  const availabilityDate = normalizeIsoDate(raw.availabilityDate) || normalizeIsoDate(raw.published) || fallbackDate;
+  const priceIdr = Number(raw.priceIdr || 0) > 0 ? Number(raw.priceIdr) : FALLBACK_PRICE_IDR;
+  const productType = (raw.labels && raw.labels.length)
+    ? `Furniture Jepara > ${raw.labels.slice(0, 3).join(' > ')}`
+    : 'Furniture Jepara > Klasik, Suar, Trembesi, Jati & Mahoni';
+
   return {
-    id: String(product?.sku || url).slice(0, 50),
-    link: url,
-    title: stripHtml(product?.name || titleMeta || url).slice(0, 150),
-    description: description.slice(0, 4800),
-    image_link: mainImg,
-    additional_image_link: extraImgs,
-    price: priceStr,
+    id: String(raw.id || raw.link).slice(0, 50),
+    title,
+    description: desc,
+    link: raw.link,
+    image_link: image,
+    additional_image_link: (raw.images || []).filter((u) => u !== image && isValidImageUrl(u)).slice(0, 9),
     availability,
-    availability_date: availabilityDate ? String(availabilityDate).slice(0, 10) : '',
-    brand: stripHtml(product?.brand?.name || DEFAULT_BRAND),
+    availability_date: availability === 'preorder' || availability === 'backorder' ? availabilityDate : '',
+    price: priceIdr > 0 ? `${priceIdr} IDR` : '',
     condition: 'new',
-    updated_at: new Date().toISOString()
+    brand: DEFAULT_BRAND,
+    identifier_exists: 'no',
+    google_product_category: '636',
+    product_type: productType,
+    material: raw.material || detectMaterial(`${title} ${desc}`)
   };
 }
 
-function buildRssXml(items) {
+function buildFeedXml(items) {
   const xmlItems = items.map((it) => {
-    const extraImgTags = (it.additional_image_link || [])
+    const extra = it.additional_image_link
       .map((u) => `      <g:additional_image_link>${escapeXml(u)}</g:additional_image_link>`)
       .join('\n');
+    const shippingBlock = SHIPPING_PRICE_IDR > 0
+      ? `      <g:shipping><g:country>ID</g:country><g:price>${SHIPPING_PRICE_IDR} IDR</g:price></g:shipping>`
+      : '';
     return [
       '    <item>',
       `      <g:id>${escapeXml(it.id)}</g:id>`,
@@ -256,12 +363,17 @@ function buildRssXml(items) {
       `      <g:description>${escapeXml(it.description)}</g:description>`,
       `      <g:link>${escapeXml(it.link)}</g:link>`,
       `      <g:image_link>${escapeXml(it.image_link)}</g:image_link>`,
-      extraImgTags,
-      it.price ? `      <g:price>${escapeXml(it.price)}</g:price>` : '',
+      extra,
       `      <g:availability>${escapeXml(it.availability)}</g:availability>`,
       it.availability_date ? `      <g:availability_date>${escapeXml(it.availability_date)}</g:availability_date>` : '',
+      it.price ? `      <g:price>${escapeXml(it.price)}</g:price>` : '',
+      `      <g:condition>${escapeXml(it.condition)}</g:condition>`,
       `      <g:brand>${escapeXml(it.brand)}</g:brand>`,
-      `      <g:condition>${escapeXml(it.condition || 'new')}</g:condition>`,
+      `      <g:identifier_exists>${escapeXml(it.identifier_exists)}</g:identifier_exists>`,
+      `      <g:google_product_category>${escapeXml(it.google_product_category)}</g:google_product_category>`,
+      `      <g:product_type>${escapeXml(it.product_type)}</g:product_type>`,
+      `      <g:material>${escapeXml(it.material)}</g:material>`,
+      shippingBlock,
       '    </item>'
     ].filter(Boolean).join('\n');
   }).join('\n');
@@ -269,9 +381,9 @@ function buildRssXml(items) {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:g="http://base.google.com/ns/1.0">
   <channel>
-    <title>${escapeXml(DEFAULT_BRAND)} — Product Feed</title>
+    <title>${escapeXml(DEFAULT_BRAND)} — Merchant Center Feed</title>
     <link>${escapeXml(SITE_URL)}</link>
-    <description>Katalog Google Merchant Center untuk furniture klasik, suar, trembesi, kayu jati, dan mahoni Jepara.</description>
+    <description>Katalog lengkap furniture klasik, suar, trembesi, kayu jati, dan mahoni Jepara.</description>
 ${xmlItems}
   </channel>
 </rss>
@@ -280,8 +392,7 @@ ${xmlItems}
 
 async function loadCache() {
   try {
-    const raw = await fs.readFile(CACHE_FILE, 'utf8');
-    return JSON.parse(raw);
+    return JSON.parse(await fs.readFile(CACHE_FILE, 'utf8'));
   } catch {
     return {};
   }
@@ -293,58 +404,61 @@ async function saveCache(cache) {
 }
 
 async function main() {
+  const startedAt = Date.now();
+  const limiter = new AdaptiveLimiter(INITIAL_CONCURRENCY, MAX_CONCURRENCY);
   const cache = await loadCache();
-  const { urls, rssFallbackMap } = await collectSitemapUrls();
-  console.log(`[INFO] Total URL kandidat produk: ${urls.length}`);
+
+  const [feedMap, sitemapUrls] = await Promise.all([
+    fetchBloggerFeedAll(limiter),
+    collectSitemapUrls(limiter)
+  ]);
+
+  const allUrls = Array.from(new Set([...feedMap.keys(), ...sitemapUrls]));
+  console.log(`[INFO] Total URL kandidat unik: ${allUrls.length}`);
 
   let idx = 0;
-  let okCount = 0;
-  let cacheCount = 0;
-  let rssCount = 0;
-  let failCount = 0;
-  const results = [];
+  let enriched = 0;
+  let skippedNoImg = 0;
+  const fallbackDate = new Date().toISOString().slice(0, 10);
+  const finalItems = [];
 
   async function worker() {
-    while (idx < urls.length) {
-      const current = idx++;
-      const url = urls[current];
-      try {
-        const html = await fetchWithRetry(url);
-        const item = parseProductFromHtml(url, html);
-        if (item.title && item.image_link) {
-          cache[url] = item;
-          results.push(item);
-          okCount++;
-        }
-      } catch (err) {
-        console.warn(`[WARN] Gagal fetch ${url}: Gagal fetch ${url}: ${err.message}`);
-        if (cache[url]) {
-          results.push(cache[url]);
-          cacheCount++;
-        } else if (USE_RSS_FALLBACK && rssFallbackMap.has(url)) {
-          results.push(rssFallbackMap.get(url));
-          rssCount++;
-        } else {
-          failCount++;
+    while (idx < allUrls.length) {
+      const i = idx++;
+      const url = allUrls[i];
+      let record = feedMap.get(url) || cache[url] || { link: url, images: [], labels: [], availability: 'preorder' };
+
+      if (HTML_ENRICH) {
+        try {
+          const html = await fetchText(url, limiter, { retries: MAX_RETRIES });
+          record = enrichFromHtml(record, html, url);
+          cache[url] = record;
+          enriched++;
+        } catch {
+          if (cache[url]) record = { ...cache[url], ...record, images: (record.images?.length ? record.images : cache[url].images) };
         }
       }
-      if ((current + 1) % 100 === 0) {
-        console.log(`[PROGRESS] ${current + 1}/${urls.length} halaman diproses`);
+
+      const finalized = finalizeMerchantItem(record, fallbackDate);
+      if (finalized) finalItems.push(finalized);
+      else skippedNoImg++;
+
+      if ((i + 1) % 200 === 0) {
+        console.log(`[PROGRESS] ${i + 1}/${allUrls.length} (concurrency=${limiter.limit})`);
       }
-      if (DELAY_MS > 0) await sleep(DELAY_MS);
+      if (BASE_DELAY_MS > 0) await sleep(BASE_DELAY_MS);
     }
   }
 
-  const workers = Array.from({ length: CONCURRENCY }, () => worker());
-  await Promise.all(workers);
-
+  await Promise.all(Array.from({ length: INITIAL_CONCURRENCY }, () => worker()));
   await saveCache(cache);
   await fs.mkdir(OUT_DIR, { recursive: true });
 
-  const feedXml = buildRssXml(results);
-  await fs.writeFile(path.join(OUT_DIR, 'feed.xml'), feedXml, 'utf8');
+  const xml = buildFeedXml(finalItems);
+  await fs.writeFile(path.join(OUT_DIR, 'feed.xml'), xml, 'utf8');
 
-  console.log(`[DONE] Total item feed: ${results.length} (live=${okCount}, cache=${cacheCount}, rss=${rssCount}, skip=${failCount})`);
+  const sec = ((Date.now() - startedAt) / 1000).toFixed(1);
+  console.log(`[DONE] ${finalItems.length} item valid di ${OUT_DIR}/feed.xml | enriched=${enriched} | skip_no_img=${skippedNoImg} | durasi=${sec}s`);
 }
 
 main().catch((err) => {
