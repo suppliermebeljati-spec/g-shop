@@ -6,14 +6,14 @@ const OUT_DIR = process.env.FEED_OUT_DIR || 'docs';
 const CACHE_FILE = process.env.FEED_CACHE_FILE || '.cache/feed-pages.json';
 const DEFAULT_BRAND = 'Sultan Klasik Furniture';
 
-// Tuning kecepatan untuk ribuan postingan
-const INITIAL_CONCURRENCY = Math.max(1, Number(process.env.FEED_CONCURRENCY || 16));
-const MAX_CONCURRENCY = Math.max(INITIAL_CONCURRENCY, Number(process.env.FEED_MAX_CONCURRENCY || 24));
-const BASE_DELAY_MS = Math.max(0, Number(process.env.FEED_DELAY_MS || 0));
-const MAX_RETRIES = Math.max(1, Number(process.env.FEED_MAX_RETRIES || 5));
-const FORCE_HTML_ENRICH = process.env.FEED_FORCE_HTML === '1';
-const USE_SITEMAP_DISCOVERY = process.env.FEED_USE_SITEMAP !== '0';
-const CACHE_SAVE_EVERY = Math.max(100, Number(process.env.FEED_CACHE_SAVE_EVERY || 500));
+// Konfigurasi kecepatan & batching ribuan produk
+const MAX_HTML_PER_RUN = Math.max(0, Number(process.env.FEED_MAX_HTML || 1000));
+const INITIAL_CONCURRENCY = Math.max(1, Number(process.env.FEED_CONCURRENCY || 10));
+const MAX_CONCURRENCY = Math.max(INITIAL_CONCURRENCY, Number(process.env.FEED_MAX_CONCURRENCY || 16));
+const BASE_DELAY_MS = Math.max(0, Number(process.env.FEED_DELAY_MS || 20));
+const MAX_RETRIES = Math.max(0, Number(process.env.FEED_MAX_RETRIES || 2));
+const TIMEOUT_MS = Math.max(2000, Number(process.env.FEED_TIMEOUT_MS || 8000));
+const CACHE_SAVE_EVERY = Math.max(50, Number(process.env.FEED_CACHE_SAVE_EVERY || 100));
 
 // Harga fallback (0 = skip item tanpa harga agar valid di Google Merchant Center)
 const FALLBACK_PRICE_IDR = Math.max(0, Number(process.env.FEED_FALLBACK_PRICE_IDR || 0));
@@ -79,8 +79,6 @@ function detectMaterial(text = '') {
 
 function extractPriceFromContent(rawHtml = '') {
   if (!rawHtml) return 0;
-
-  // 1. Cek JSON-LD langsung di dalam konten postingan
   const ldBlocks = Array.from(
     rawHtml.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)
   ).map((m) => m[1]);
@@ -96,15 +94,12 @@ function extractPriceFromContent(rawHtml = '') {
       }
     } catch {}
   }
-
-  // 2. Regex harga format Rupiah / IDR di teks artikel
   const plain = stripHtml(rawHtml);
   const rpMatch = plain.match(/(?:Rp\.?|IDR)\s*([\d]{1,3}(?:[.,]\d{3})+|\d{6,})/i);
   if (rpMatch) {
     const num = Number(rpMatch[1].replace(/[^\d]/g, ''));
     if (num >= 50000) return num;
   }
-
   return 0;
 }
 
@@ -134,7 +129,7 @@ function isProductUrl(url = '') {
   return /\.html$/i.test(url);
 }
 
-class AdaptiveLimiter {
+class FastLimiter {
   constructor(initial, max) {
     this.limit = initial;
     this.max = max;
@@ -167,21 +162,20 @@ class AdaptiveLimiter {
 
   recordSuccess() {
     this.streakOk++;
-    if (this.streakOk >= 60 && this.limit < this.max) {
+    if (this.streakOk >= 40 && this.limit < this.max) {
       this.limit++;
       this.streakOk = 0;
     }
   }
 
-  recordThrottle(retryAfterSec = 0) {
+  recordThrottle() {
     this.streakOk = 0;
-    this.limit = Math.max(1, Math.floor(this.limit / 2));
-    const waitMs = retryAfterSec > 0 ? retryAfterSec * 1000 : 2500;
-    this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + Math.min(waitMs, 25000));
+    this.limit = Math.max(2, Math.floor(this.limit * 0.7));
+    this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + 2000);
   }
 }
 
-async function fetchText(url, limiter, { retries = MAX_RETRIES, timeoutMs = 15000 } = {}) {
+async function fetchText(url, limiter, { retries = MAX_RETRIES, timeoutMs = TIMEOUT_MS } = {}) {
   for (let attempt = 0; attempt <= retries; attempt++) {
     await limiter.acquire();
     const ctrl = new AbortController();
@@ -190,7 +184,7 @@ async function fetchText(url, limiter, { retries = MAX_RETRIES, timeoutMs = 1500
       const res = await fetch(url, {
         signal: ctrl.signal,
         headers: {
-          'User-Agent': `Mozilla/5.0 (compatible; SultanFeedBot/4.0; +${SITE_URL}/)`,
+          'User-Agent': `Mozilla/5.0 (compatible; SultanFeedBot/6.0; +${SITE_URL}/)`,
           'Accept': 'text/html,application/xhtml+xml,application/xml,application/json;q=0.9,*/*;q=0.8'
         }
       });
@@ -203,11 +197,9 @@ async function fetchText(url, limiter, { retries = MAX_RETRIES, timeoutMs = 1500
       }
 
       if (res.status === 429 || res.status === 503 || res.status >= 500) {
-        const ra = Number(res.headers.get('retry-after'));
-        limiter.recordThrottle(Number.isFinite(ra) ? ra : 0);
-        const waitMs = (Number.isFinite(ra) && ra > 0 ? ra * 1000 : 700 * Math.pow(2, attempt)) + Math.floor(Math.random() * 300);
+        limiter.recordThrottle();
         if (attempt < retries) {
-          await sleep(Math.min(waitMs, 25000));
+          await sleep(500 * (attempt + 1));
           continue;
         }
       }
@@ -216,21 +208,21 @@ async function fetchText(url, limiter, { retries = MAX_RETRIES, timeoutMs = 1500
       clearTimeout(timer);
       limiter.release();
       if (attempt === retries) throw err;
-      await sleep(Math.min(700 * Math.pow(2, attempt) + Math.floor(Math.random() * 300), 25000));
+      await sleep(400 * (attempt + 1));
     }
   }
 }
 
-// Tahap 1A: Ambil seluruh postingan secara massal dari Blogger JSON Feed (150 item/request)
+// Tahap 1A: Tarik cepat via Blogger JSON Feed (max-results=500)
 async function fetchBloggerFeedAll(limiter) {
   const map = new Map();
-  const maxResults = 150;
+  const maxResults = 500;
   let startIndex = 1;
 
   while (true) {
     const endpoint = `${SITE_URL}/feeds/posts/default?alt=json&start-index=${startIndex}&max-results=${maxResults}`;
     try {
-      const raw = await fetchText(endpoint, limiter, { retries: 4 });
+      const raw = await fetchText(endpoint, limiter, { retries: 2, timeoutMs: 12000 });
       const data = JSON.parse(raw);
       const entries = data?.feed?.entry || [];
       if (!entries.length) break;
@@ -273,22 +265,19 @@ async function fetchBloggerFeedAll(limiter) {
 
       const total = Number(data?.feed?.openSearch$totalResults?.$t || 0);
       startIndex += entries.length;
-      if (map.size % 600 === 0 || (total && startIndex > total)) {
-        console.log(`[FEED-JSON] Terkumpul ${map.size}${total ? `/${total}` : ''} produk...`);
-      }
       if (total && startIndex > total) break;
       if (entries.length < maxResults) break;
     } catch (err) {
-      console.warn(`[WARN] Feed JSON berhenti di start-index=${startIndex}: ${err.message}`);
+      console.warn(`[WARN] Feed JSON stop di start-index=${startIndex}: ${err.message}`);
       break;
     }
   }
 
-  console.log(`[FEED-JSON] Selesai — total ${map.size} produk dari JSON API`);
+  console.log(`[FEED-JSON] Terambil ${map.size} produk dari Blogger API`);
   return map;
 }
 
-// Tahap 1B: Lengkapi URL yang mungkin tidak muncul di JSON Feed dari sitemap.xml
+// Tahap 1B: Ambil semua URL dari sitemap.xml secara paralel
 function extractSitemapEntries(xml = '') {
   const entries = [];
   const urlBlockRe = /<url>([\s\S]*?)<\/url>/gi;
@@ -312,27 +301,22 @@ function extractLocs(xml = '') {
 
 async function collectSitemapEntries(limiter) {
   const rootSitemap = `${SITE_URL}/sitemap.xml`;
-  const seenSitemaps = new Set([rootSitemap]);
   const map = new Map();
 
   try {
-    const xml = await fetchText(rootSitemap, limiter, { retries: 3 });
+    const xml = await fetchText(rootSitemap, limiter, { retries: 2, timeoutMs: 10000 });
     const locs = extractLocs(xml);
     const subSitemaps = locs.filter((loc) => /sitemap\.xml\?page=\d+|sitemap-\d+\.xml/i.test(loc));
 
     if (subSitemaps.length > 0) {
       await Promise.all(
         subSitemaps.map(async (subUrl) => {
-          if (seenSitemaps.has(subUrl)) return;
-          seenSitemaps.add(subUrl);
           try {
-            const subXml = await fetchText(subUrl, limiter, { retries: 3 });
+            const subXml = await fetchText(subUrl, limiter, { retries: 2, timeoutMs: 10000 });
             for (const entry of extractSitemapEntries(subXml)) {
               if (isProductUrl(entry.loc)) map.set(entry.loc, entry.lastmod);
             }
-          } catch (err) {
-            console.warn(`[WARN] Gagal ambil sub-sitemap ${subUrl}: ${err.message}`);
-          }
+          } catch {}
         })
       );
     } else {
@@ -341,14 +325,13 @@ async function collectSitemapEntries(limiter) {
       }
     }
   } catch (err) {
-    console.warn(`[WARN] Gagal ambil sitemap utama ${rootSitemap}: ${err.message}`);
+    console.warn(`[WARN] Sitemap gagal: ${err.message}`);
   }
 
   console.log(`[SITEMAP] Ditemukan ${map.size} URL produk di sitemap.xml`);
   return map;
 }
 
-// Tahap 2: Fallback scrape HTML hanya jika data belum lengkap
 function enrichFromHtml(baseItem, html, url) {
   const item = { ...baseItem, link: url };
   const ldBlocks = Array.from(
@@ -400,10 +383,7 @@ function enrichFromHtml(baseItem, html, url) {
   );
   if (dateFromLd) item.availabilityDate = dateFromLd;
 
-  if (!item.labels?.length) {
-    item.labels = extractLabelsFromHtml(html);
-  }
-
+  if (!item.labels?.length) item.labels = extractLabelsFromHtml(html);
   item.material = detectMaterial(`${item.title} ${(item.labels || []).join(' ')} ${item.description}`);
   return item;
 }
@@ -515,17 +495,17 @@ async function saveCache(cache) {
 
 async function main() {
   const startedAt = Date.now();
-  const limiter = new AdaptiveLimiter(INITIAL_CONCURRENCY, MAX_CONCURRENCY);
+  const limiter = new FastLimiter(INITIAL_CONCURRENCY, MAX_CONCURRENCY);
   const cache = await loadCache();
+  console.log(`[CACHE] Loaded ${Object.keys(cache).length} item dari ${CACHE_FILE}`);
 
-  // 1. Ambil paralel dari Blogger JSON Feed & sitemap.xml
+  // 1. Ambil paralel dari Blogger JSON Feed & Sitemap
   const [feedMap, sitemapMap] = await Promise.all([
     fetchBloggerFeedAll(limiter),
-    USE_SITEMAP_DISCOVERY ? collectSitemapEntries(limiter) : Promise.resolve(new Map())
+    collectSitemapEntries(limiter)
   ]);
 
-  // Gabungkan URL dari JSON Feed dan sitemap.xml agar tidak ada yang terlewat
-  let addedFromSitemap = 0;
+  // 2. Gabungkan SEMUA URL (JSON Feed + Sitemap + Cache) agar XML tidak pernah menyusut
   for (const [url, lastmod] of sitemapMap.entries()) {
     if (!feedMap.has(url)) {
       const cached = cache[url];
@@ -543,15 +523,21 @@ async function main() {
         availabilityDate: lastmod,
         material: 'Kayu Jati, Mahoni & Suar Trembesi'
       });
-      addedFromSitemap++;
+    }
+  }
+
+  for (const [url, cached] of Object.entries(cache)) {
+    if (!feedMap.has(url) && cached?.title) {
+      feedMap.set(url, cached);
     }
   }
 
   const allUrls = Array.from(feedMap.keys());
-  console.log(`[DISCOVERY] Total unik=${allUrls.length} (dari sitemap tambahan=${addedFromSitemap})`);
 
-  // 2. Tentukan mana saja yang perlu fallback scrape HTML
+  // 3. Pilih maksimal MAX_HTML_PER_RUN URL yang belum lengkap untuk di-fetch HTML
   const needHtml = [];
+  let totalIncomplete = 0;
+
   for (const url of allUrls) {
     const item = feedMap.get(url);
     const cached = cache[url];
@@ -564,19 +550,20 @@ async function main() {
       if (!item.images?.length && cached.images?.length) item.images = cached.images;
     }
 
-    const hasTitle = Boolean(item.title);
-    const hasPrice = item.priceIdr > 0;
-    const hasImage = (item.images?.length || 0) > 0;
-
-    if (FORCE_HTML_ENRICH || !hasTitle || !hasPrice || !hasImage) {
-      needHtml.push(url);
+    const isComplete = Boolean(item.title) && (item.images?.length || 0) > 0 && item.priceIdr > 0;
+    if (!isComplete) {
+      totalIncomplete++;
+      if (needHtml.length < MAX_HTML_PER_RUN) {
+        needHtml.push(url);
+      }
     }
   }
 
-  console.log(`[HYBRID] Langsung siap=${allUrls.length - needHtml.length} | Perlu fallback HTML=${needHtml.length}`);
+  console.log(`[AUTO-BATCH] Total URL=${allUrls.length} | Belum lengkap=${totalIncomplete} | Diproses run ini=${needHtml.length}`);
 
   let idx = 0;
-  let htmlFetched = 0;
+  let okCount = 0;
+  let failCount = 0;
   let sinceSave = 0;
 
   async function worker() {
@@ -586,22 +573,24 @@ async function main() {
       let record = feedMap.get(url);
 
       try {
-        const html = await fetchText(url, limiter, { retries: MAX_RETRIES });
+        const html = await fetchText(url, limiter);
         record = enrichFromHtml(record, html, url);
         feedMap.set(url, record);
         cache[url] = record;
-        htmlFetched++;
+        okCount++;
         sinceSave++;
 
         if (sinceSave >= CACHE_SAVE_EVERY) {
           sinceSave = 0;
           await saveCache(cache);
-          console.log(`[CACHE] Tersimpan otomatis (${htmlFetched} HTML diproses)`);
         }
-      } catch {}
+      } catch {
+        failCount++;
+      }
 
-      if ((i + 1) % 250 === 0) {
-        console.log(`[HTML-FALLBACK] ${i + 1}/${needHtml.length} (concurrency=${limiter.limit})`);
+      if ((i + 1) % 50 === 0 || i + 1 === needHtml.length) {
+        const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+        console.log(`[PROGRESS] ${i + 1}/${needHtml.length} | ok=${okCount} | fail=${failCount} | conc=${limiter.limit} | ${elapsed}s`);
       }
       if (BASE_DELAY_MS > 0) await sleep(BASE_DELAY_MS);
     }
@@ -611,13 +600,12 @@ async function main() {
     await Promise.all(Array.from({ length: Math.min(INITIAL_CONCURRENCY, needHtml.length) }, () => worker()));
   }
 
-  // Sinkronkan seluruh item ke cache terakhir
   for (const [url, rec] of feedMap.entries()) {
     cache[url] = rec;
   }
   await saveCache(cache);
 
-  // 3. Finalisasi & validasi Google Merchant Center
+  // 4. Bangun docs/feed.xml dari SELURUH produk yang sudah lengkap
   const fallbackDate = new Date().toISOString().slice(0, 10);
   const seenIds = new Set();
   const finalItems = [];
@@ -646,10 +634,12 @@ async function main() {
   const report = {
     generated_at: new Date().toISOString(),
     site_url: SITE_URL,
-    total_discovered: allUrls.length,
-    added_from_sitemap: addedFromSitemap,
-    html_fallback_requested: needHtml.length,
-    html_fallback_succeeded: htmlFetched,
+    total_urls: allUrls.length,
+    total_incomplete_before_run: totalIncomplete,
+    html_batch_limit: MAX_HTML_PER_RUN,
+    html_requested: needHtml.length,
+    html_ok: okCount,
+    html_fail: failCount,
     valid_items: finalItems.length,
     skipped_no_image_or_title: skippedNoImg,
     skipped_no_price: skippedNoPrice,
@@ -657,7 +647,7 @@ async function main() {
   };
   await fs.writeFile(path.join(OUT_DIR, 'feed-report.json'), JSON.stringify(report, null, 2), 'utf8');
 
-  console.log(`[DONE] ${finalItems.length} item valid di ${OUT_DIR}/feed.xml | total=${allUrls.length} | html_fallback=${htmlFetched}/${needHtml.length} | skip_no_img=${skippedNoImg} | skip_no_price=${skippedNoPrice} | durasi=${sec}s`);
+  console.log(`[DONE] ${finalItems.length} item valid di ${OUT_DIR}/feed.xml | sisa_belum_lengkap=${Math.max(0, totalIncomplete - okCount)} | ok=${okCount} fail=${failCount} | durasi=${sec}s`);
 }
 
 main().catch((err) => {
