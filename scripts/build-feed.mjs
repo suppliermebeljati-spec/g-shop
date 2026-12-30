@@ -150,10 +150,15 @@ async function fetchAllFromJsonFeed() {
   let startIndex = 1;
 
   while (true) {
-    const endpoint = `${SITE_URL}/feeds/posts/default?alt=json&start-index=${startIndex}&max-results=${MAX_RESULTS}`;
-    const data = await fetchJsonWithRetry(endpoint);
-    const entries = data?.feed?.entry || [];
-    if (!entries.length) break;
+    const total = Number(data?.feed?.openSearch$totalResults?.$t || 0);
+    console.log(`[JSON-FEED] Progress start-index=${startIndex} | terkumpul valid=${items.length}${total ? ` (total post=${total})` : ''}`);
+    startIndex += entries.length;
+    if (total && startIndex > total) break;
+    await sleep(150);
+  }
+
+  return items;
+}
 
     for (const e of entries) {
       const link = (e.link || []).find((l) => l.rel === 'alternate')?.href?.trim() || '';
