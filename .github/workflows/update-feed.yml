@@ -1,23 +1,19 @@
-name: Update Merchant Feed
+name: Build Merchant Center Feed
 
 on:
-  schedule:
-    # Jalan otomatis setiap hari pukul 02:00 WIB (19:00 UTC)
-    - cron: '0 19 * * *'
   workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
 
 permissions:
   contents: read
   pages: write
   id-token: write
 
-concurrency:
-  group: pages
-  cancel-in-progress: false
-
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,27 +24,30 @@ jobs:
           node-version: '20'
 
       - name: Restore feed cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: |
-            .cache/feed-pages.json
-            docs
-          key: merchant-feed-${{ runner.os }}-${{ github.run_id }}
+          path: .cache/feed-pages.json
+          key: feed-cache-${{ github.run_id }}
           restore-keys: |
-            merchant-feed-${{ runner.os }}-
+            feed-cache-
 
       - name: Generate Merchant Center XML
         env:
-          SITE_URL: 'https://www.furnituresultan.com'
-          FEED_CONCURRENCY: '8'
-          FEED_MAX_CONCURRENCY: '16'
-          FEED_DELAY_MS: '120'
-          FEED_MAX_RETRIES: '5'
-          FEED_CACHE_FILE: '.cache/feed-pages.json'
-          FEED_HTML_ENRICH: '1'
-          FEED_FALLBACK_PRICE_IDR: '0'
-          FEED_SHIPPING_PRICE_IDR: '0'
+          FEED_MAX_HTML: "1000"
+          FEED_CONCURRENCY: "10"
+          FEED_MAX_CONCURRENCY: "16"
+          FEED_DELAY_MS: "20"
+          FEED_MAX_RETRIES: "2"
+          FEED_TIMEOUT_MS: "8000"
+          FEED_CACHE_SAVE_EVERY: "100"
         run: node scripts/build-feed.mjs
+
+      - name: Save feed cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/feed-pages.json
+          key: feed-cache-${{ github.run_id }}
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
@@ -58,13 +57,5 @@ jobs:
         with:
           path: docs
 
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
       - name: Deploy to GitHub Pages
-        id: deployment
         uses: actions/deploy-pages@v4
