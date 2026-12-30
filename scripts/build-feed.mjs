@@ -48,11 +48,14 @@ function stripHtml(html = '') {
 function toHdImage(url = '') {
   if (!url) return '';
   let u = String(url).trim();
+  if (u.startsWith('//')) u = 'https:' + u;
   if (u.startsWith('http://')) u = 'https://' + u.slice(7);
-  if (/googleusercontent|bp\.blogspot/.test(u)) {
-    u = u
-      .replace(/=(s|w)\d+[^&]*/i, '=w1200-rw')
-      .replace(/\/(s\d+|w\d+(?:-h\d+)?[^/]*?)(-rw)?\//i, '/w1200-rw/');
+
+  if (/googleusercontent\.com|bp\.blogspot\.com/.test(u)) {
+    // 1. Format parameter di ujung URL (=s72-c, =w200-h200-p, dll.)
+    u = u.replace(/=(s|w|h)\d+[^&#?]*/i, '=s1600');
+    // 2. Format folder di tengah path (/s72-c/, /s320/, /w200-h200-c/, dll.)
+    u = u.replace(/\/(s|w|h)\d+(?:-[a-z0-9]+)*\//gi, '/s1600/');
   }
   return u;
 }
