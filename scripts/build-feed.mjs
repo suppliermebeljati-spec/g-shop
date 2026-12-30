@@ -25,11 +25,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function escapeXml(str = '') {
   return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
+    .replace(/&/g, '&')
+    .replace(/</g, '<')
+    .replace(/>/g, '>')
+    .replace(/"/g, '"')
+    .replace(/'/g, ''');
 }
 
 function stripHtml(html = '') {
@@ -37,10 +37,10 @@ function stripHtml(html = '') {
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/ /gi, ' ')
+    .replace(/&/gi, '&')
+    .replace(/"/gi, '"')
+    .replace(/'|'/gi, "'")
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -287,6 +287,18 @@ async function main() {
   await fs.mkdir(OUT_DIR, { recursive: true });
   await fs.writeFile(path.join(OUT_DIR, 'feed.xml'), xml, 'utf8');
   await fs.writeFile('feed.xml', xml, 'utf8');
+
+  // Buat index.html sederhana agar URL root GitHub Pages tidak 404
+  const indexHtml = `<!doctype html>
+<html lang="id">
+<head><meta charset="utf-8"><title>${escapeXml(DEFAULT_BRAND)} Feed</title></head>
+<body>
+  <h1>${escapeXml(DEFAULT_BRAND)} — Google Merchant Center Feed</h1>
+  <p>Total produk valid: <strong>${items.length}</strong></p>
+  <p><a href="./feed.xml">Buka feed.xml</a></p>
+</body>
+</html>`;
+  await fs.writeFile(path.join(OUT_DIR, 'index.html'), indexHtml, 'utf8');
 
   const sec = ((Date.now() - startedAt) / 1000).toFixed(1);
   console.log(`[DONE] ${items.length} item valid ditulis ke ${OUT_DIR}/feed.xml dan feed.xml dalam ${sec}s`);
