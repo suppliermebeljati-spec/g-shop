@@ -29,7 +29,7 @@ function escapeXml(str = '') {
     .replace(/</g, '<')
     .replace(/>/g, '>')
     .replace(/"/g, '"')
-    .replace(/'/g, ''');
+    .replace(/'/g, '&apos;');
 }
 
 function stripHtml(html = '') {
