@@ -288,7 +288,6 @@ async function main() {
   await fs.writeFile(path.join(OUT_DIR, 'feed.xml'), xml, 'utf8');
   await fs.writeFile('feed.xml', xml, 'utf8');
 
-  // Buat index.html sederhana agar URL root GitHub Pages tidak 404
   const indexHtml = `<!doctype html>
 <html lang="id">
 <head><meta charset="utf-8"><title>${escapeXml(DEFAULT_BRAND)} Feed</title></head>
