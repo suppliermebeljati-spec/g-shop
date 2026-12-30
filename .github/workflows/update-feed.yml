@@ -1,4 +1,4 @@
-name: Build Merchant Center Feed
+name: Update & Deploy Merchant Center Feed
 
 on:
   workflow_dispatch:
@@ -10,10 +10,14 @@ permissions:
   pages: write
   id-token: write
 
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,31 +27,20 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Restore feed cache
-        uses: actions/cache/restore@v4
-        with:
-          path: .cache/feed-pages.json
-          key: feed-cache-${{ github.run_id }}
-          restore-keys: |
-            feed-cache-
-
       - name: Generate Merchant Center XML
         env:
-          FEED_MAX_HTML: "1000"
-          FEED_CONCURRENCY: "10"
-          FEED_MAX_CONCURRENCY: "16"
-          FEED_DELAY_MS: "20"
-          FEED_MAX_RETRIES: "2"
-          FEED_TIMEOUT_MS: "8000"
-          FEED_CACHE_SAVE_EVERY: "100"
+          SITE_URL: "https://www.furnituresultan.com"
+          FEED_ALLOW_NO_PRICE: "0"          # Ubah ke "1" jika ingin produk tanpa harga ikut masuk
+          FEED_FALLBACK_PRICE_IDR: "0"      # Atau isi harga default jika diperlukan
+          FEED_SHIPPING_COUNTRY: "ID"
+          FEED_SHIPPING_SERVICE: "Ekspedisi Truk Mebel Jepara"
+          FEED_SHIPPING_PRICE_IDR: "0"      # Isi angka ongkir jika ingin <g:shipping> tampil di XML
+          FEED_MIN_HANDLING_TIME: "1"
+          FEED_MAX_HANDLING_TIME: "14"
+          FEED_MIN_TRANSIT_TIME: "2"
+          FEED_MAX_TRANSIT_TIME: "7"
+          FEED_RETURN_POLICY_LABEL: ""      # Opsional: samakan dengan label kebijakan retur di Merchant Center
         run: node scripts/build-feed.mjs
-
-      - name: Save feed cache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: .cache/feed-pages.json
-          key: feed-cache-${{ github.run_id }}
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
@@ -57,5 +50,13 @@ jobs:
         with:
           path: docs
 
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
       - name: Deploy to GitHub Pages
+        id: deployment
         uses: actions/deploy-pages@v4
